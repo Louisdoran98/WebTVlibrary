@@ -1,223 +1,153 @@
 package com.example.webtvlibrary
 
-import android.content.Context
+import android.annotation.SuppressLint
 import android.os.Bundle
-import android.widget.Toast
+import android.view.ViewGroup
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
-import androidx.compose.runtime.*
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.tv.material3.*
-import coil.compose.AsyncImage
-import kotlinx.coroutines.launch
+import androidx.compose.ui.viewinterop.AndroidView
+
+data class ResolvedStream(
+    val streamUrl: String,
+    val referer: String
+)
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
-            MaterialTheme(colorScheme = darkColorScheme()) {
-                WebTvApp()
+            MaterialTheme {
+                Surface(
+                    modifier = Modifier.fillMaxSize(),
+                    color = Color.Black
+                ) {
+                    WebTvApp()
+                }
             }
         }
     }
 }
 
-@OptIn(ExperimentalTvMaterial3Api::class)
+@SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun WebTvApp() {
-    val context = LocalContext.current
-    val prefs = remember { context.getSharedPreferences("webtv_prefs", Context.MODE_PRIVATE) }
-    val scope = rememberCoroutineScope()
-
-    var siteUrl by remember { mutableStateOf(prefs.getString("saved_url", "") ?: "") }
-    var searchTemplate by remember { mutableStateOf(prefs.getString("search_template", "") ?: "") }
-    var searchQuery by remember { mutableStateOf("") }
-    var videos by remember { mutableStateOf<List<VideoItem>>(emptyList()) }
-    var isLoading by remember { mutableStateOf(false) }
-    var statusText by remember { mutableStateOf("Enter a video website URL above to load its library.") }
     var activeStream by remember { mutableStateOf<ResolvedStream?>(null) }
+    var isLoading by remember { mutableStateOf(true) }
+    var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var lastCapturedUrl by remember { mutableStateOf<String?>(null) }
 
-    fun loadWebsite(urlInput: String) {
-        if (urlInput.isBlank()) return
-        scope.launch {
-            isLoading = true
-            statusText = "Connecting & detecting site search engine..."
-            try {
-                val normalized = WebScraper.normalizeUrl(urlInput)
-                siteUrl = normalized
-                val detectedSearch = WebScraper.detectSearchTemplate(normalized)
-                searchTemplate = detectedSearch
-
-                prefs.edit()
-                    .putString("saved_url", normalized)
-                    .putString("search_template", detectedSearch)
-                    .apply()
-
-                val items = WebScraper.fetchVideoGrid(normalized)
-                videos = items
-                statusText = if (items.isEmpty()) {
-                    "No videos detected on landing page. Try searching above."
-                } else {
-                    "Loaded ${items.size} videos • Search ready"
-                }
-            } catch (e: Exception) {
-                statusText = "Error loading site: ${e.localizedMessage}"
-            } finally {
-                isLoading = false
+    val currentStream = activeStream
+    if (currentStream != null) {
+        VideoPlayerScreen(
+            stream = currentStream,
+            onBack = {
+                activeStream = null
             }
+        )
+    } else {
+        BackHandler(enabled = webViewRef?.canGoBack() == true) {
+            webViewRef?.goBack()
         }
-    }
 
-    fun runWebsiteSearch(query: String) {
-        if (query.isBlank() || searchTemplate.isBlank()) return
-        scope.launch {
-            isLoading = true
-            statusText = "Searching website for \"$query\"..."
-            try {
-                val items = WebScraper.searchSite(searchTemplate, query)
-                videos = items
-                statusText = "Found ${items.size} results for \"$query\""
-            } catch (e: Exception) {
-                statusText = "Search failed: ${e.localizedMessage}"
-            } finally {
-                isLoading = false
-            }
-        }
-    }
-
-    LaunchedEffect(Unit) {
-        if (siteUrl.isNotBlank()) loadWebsite(siteUrl)
-    }
-
-    // Fullscreen player view when a video stream is resolved
-    activeStream?.let { stream ->
-        VideoPlayerScreen(stream = stream, onBack = { activeStream = null })
-        return
-    }
-
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color(0xFF0F1115))
-            .padding(horizontal = 36.dp, vertical = 24.dp)
-    ) {
-        // Top Control Bar: Website URL Input + Live Website Search Input
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black)
         ) {
-            OutlinedTextField(
-                value = siteUrl,
-                onValueChange = { siteUrl = it },
-                label = { Text("Website URL") },
-                singleLine = true,
-                modifier = Modifier.weight(1.2f),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedTextColor = Color.White,
-                    unfocusedTextColor = Color.LightGray
-                ),
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
-                keyboardActions = KeyboardActions(onGo = { loadWebsite(siteUrl) })
-            )
+            AndroidView(
+                modifier = Modifier.fillMaxSize(),
+                factory = { context ->
+                    WebView(context).apply {
+                        layoutParams = ViewGroup.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT
+                        )
+                        isFocusable = true
+                        isFocusableInTouchMode = true
+                        requestFocus()
 
-            Button(onClick = { loadWebsite(siteUrl) }) {
-                Text("Load Site")
-            }
+                        settings.apply {
+                            javaScriptEnabled = true
+                            domStorageEnabled = true
+                            mediaPlaybackRequiresUserGesture = false
+                            mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                            userAgentString =
+                                "Mozilla/5.0 (Linux; Android 14; Android TV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+                        }
 
-            OutlinedTextField(
-                value = searchQuery,
-                onValueChange = { searchQuery = it },
-                label = { Text("Search Website Videos") },
-                singleLine = true,
-                modifier = Modifier.weight(1f),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedTextColor = Color.White,
-                    unfocusedTextColor = Color.LightGray
-                ),
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                keyboardActions = KeyboardActions(onSearch = { runWebsiteSearch(searchQuery) })
-            )
+                        webChromeClient = WebChromeClient()
 
-            Button(onClick = { runWebsiteSearch(searchQuery) }) {
-                Text("Search")
-            }
-        }
+                        webViewClient = object : WebViewClient() {
+                            override fun onPageFinished(view: WebView?, url: String?) {
+                                super.onPageFinished(view, url)
+                                isLoading = false
+                            }
 
-        Spacer(modifier = Modifier.height(12.dp))
+                            override fun shouldInterceptRequest(
+                                view: WebView?,
+                                request: WebResourceRequest?
+                            ): WebResourceResponse? {
+                                val reqUrl = request?.url?.toString() ?: return null
+                                val lowerUrl = reqUrl.lowercase()
 
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(text = statusText, color = Color(0xFF9CA3AF))
-            if (isLoading) {
-                Spacer(modifier = Modifier.width(12.dp))
-                CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-            }
-        }
+                                val isVideoStream = (lowerUrl.contains(".m3u8") || lowerUrl.contains(".mp4")) &&
+                                    !lowerUrl.endsWith(".js") &&
+                                    !lowerUrl.endsWith(".css") &&
+                                    !lowerUrl.contains("favicon")
 
-        Spacer(modifier = Modifier.height(16.dp))
+                                if (isVideoStream && reqUrl != lastCapturedUrl) {
+                                    lastCapturedUrl = reqUrl
+                                    val referer = request.requestHeaders["Referer"] ?: "https://cinejoy.pk/"
 
-        // TV Video Library Grid (D-Pad Focusable Cards)
-        LazyVerticalGrid(
-            columns = GridCells.Fixed(4),
-            verticalArrangement = Arrangement.spacedBy(20.dp),
-            horizontalArrangement = Arrangement.spacedBy(20.dp),
-            modifier = Modifier.fillMaxSize()
-        ) {
-            items(videos) { video ->
-                Card(
-                    onClick = {
-                        scope.launch {
-                            isLoading = true
-                            statusText = "Extracting video stream for ${video.title}..."
-                            val stream = WebScraper.resolvePlayableStream(video.pageUrl)
-                            isLoading = false
-                            if (stream != null) {
-                                activeStream = stream
-                            } else {
-                                Toast.makeText(
-                                    context,
-                                    "Could not find a direct video stream on this page.",
-                                    Toast.LENGTH_LONG
-                                ).show()
+                                    post {
+                                        stopLoading()
+                                        activeStream = ResolvedStream(
+                                            streamUrl = reqUrl,
+                                            referer = referer
+                                        )
+                                    }
+                                }
+                                return super.shouldInterceptRequest(view, request)
                             }
                         }
-                    },
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column {
-                        AsyncImage(
-                            model = video.thumbnailUrl,
-                            contentDescription = video.title,
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .aspectRatio(16f / 9f)
-                                .background(Color(0xFF1E222B))
-                        )
-                        Text(
-                            text = video.title,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.padding(10.dp)
-                        )
+
+                        loadUrl("https://cinejoy.pk/")
+                        webViewRef = this
                     }
+                }
+            )
+
+            if (isLoading) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(16.dp)
+                ) {
+                    CircularProgressIndicator(color = Color.White)
                 }
             }
         }

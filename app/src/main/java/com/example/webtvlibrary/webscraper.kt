@@ -1,10 +1,25 @@
 package com.example.webtvlibrary
 
+import android.annotation.SuppressLint
+import android.content.Context
+import android.graphics.Bitmap
+import android.os.Handler
+import android.os.Looper
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONArray
 import org.jsoup.Jsoup
 import java.net.URI
 import java.net.URLEncoder
+import kotlin.coroutines.resume
 
 data class VideoItem(
     val title: String,
@@ -21,11 +36,25 @@ object WebScraper {
     private const val USER_AGENT =
         "Mozilla/5.0 (Linux; Android 14; Android TV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
+    private var appContext: Context? = null
+
     /**
-     * Automatically detects the website's search URL template (e.g., https://site.com/?s={query})
+     * Call WebScraper.init(applicationContext) in MainActivity.onCreate() so the headless WebView
+     * can render JavaScript-heavy sites like cinejoy.pk.
      */
+    fun init(context: Context) {
+        appContext = context.applicationContext
+    }
+
     suspend fun detectSearchTemplate(siteUrl: String): String = withContext(Dispatchers.IO) {
         val normalized = normalizeUrl(siteUrl)
+        val uri = URI(normalized)
+        val base = "${uri.scheme}://${uri.host}"
+
+        if (uri.host?.contains("cinejoy", ignoreCase = true) == true) {
+            return@withContext "$base/search?q={query}"
+        }
+
         try {
             val doc = Jsoup.connect(normalized).userAgent(USER_AGENT).timeout(12000).get()
             val searchForm = doc.select("form").firstOrNull { form ->
@@ -43,47 +72,45 @@ object WebScraper {
             }
         } catch (_: Exception) { }
 
-        val uri = URI(normalized)
-        "${uri.scheme}://${uri.host}/?s={query}"
+        "$base/?s={query}"
     }
 
-    /**
-     * Executes a live search using the website's own search URL template
-     */
     suspend fun searchSite(searchTemplate: String, query: String): List<VideoItem> {
         val encoded = withContext(Dispatchers.IO) { URLEncoder.encode(query.trim(), "UTF-8") }
         val targetUrl = searchTemplate.replace("{query}", encoded)
         return fetchVideoGrid(targetUrl)
     }
 
-    /**
-     * Scrapes video cards (links + thumbnails + titles) from any landing or search page
-     */
-    suspend fun fetchVideoGrid(pageUrl: String): List<VideoItem> = withContext(Dispatchers.IO) {
+    suspend fun fetchVideoGrid(pageUrl: String): List<VideoItem> {
         val normalized = normalizeUrl(pageUrl)
-        val doc = Jsoup.connect(normalized).userAgent(USER_AGENT).timeout(15000).get()
+
+        // 1. Try fast static Jsoup fetch first
+        val staticItems = withContext(Dispatchers.IO) {
+            try {
+                val doc = Jsoup.connect(normalized).userAgent(USER_AGENT).timeout(10000).get()
+                parseHtmlToItems(doc.html(), normalized)
+            } catch (_: Exception) {
+                emptyList()
+            }
+        }
+        if (staticItems.isNotEmpty()) return staticItems
+
+        // 2. Fallback to headless WebView for JavaScript-rendered SPAs (like cinejoy.pk)
+        val ctx = appContext ?: return emptyList()
+        val renderedHtml = fetchRenderedHtmlWithWebView(ctx, normalized) ?: return emptyList()
+        return withContext(Dispatchers.Default) {
+            parseHtmlToItems(renderedHtml, normalized)
+        }
+    }
+
+    private fun parseHtmlToItems(html: String, baseUrl: String): List<VideoItem> {
+        val doc = Jsoup.parse(html, baseUrl)
         val results = mutableListOf<VideoItem>()
         val seenUrls = mutableSetOf<String>()
 
-        // 1. Check for RSS/Atom feed items first if URL is a feed
-        doc.select("item, entry").forEach { entry ->
-            val title = entry.selectFirst("title")?.text()?.trim().orEmpty()
-            val link = entry.selectFirst("link")?.text()?.ifEmpty {
-                entry.selectFirst("link")?.attr("href")
-            }?.trim().orEmpty()
-            val thumb = entry.selectFirst("media|thumbnail, media|content, enclosure")
-                ?.attr("url").orEmpty()
-
-            if (title.isNotEmpty() && link.isNotEmpty() && seenUrls.add(link)) {
-                results.add(VideoItem(title, link, thumb))
-            }
-        }
-        if (results.isNotEmpty()) return@withContext results
-
-        // 2. Scan HTML anchor tags containing images (standard video card layout)
         doc.select("a[href]").forEach { anchor ->
             val href = anchor.absUrl("href")
-            if (href.isEmpty() || href == normalized || href.contains("#") || !seenUrls.add(href)) return@forEach
+            if (href.isEmpty() || href == baseUrl || href.contains("#") || !seenUrls.add(href)) return@forEach
 
             val img = anchor.selectFirst("img") ?: anchor.parent()?.selectFirst("img")
             val thumb = img?.absUrl("data-src")?.ifEmpty {
@@ -91,55 +118,181 @@ object WebScraper {
             }.orEmpty()
 
             val title = anchor.attr("title")
+                .ifEmpty { anchor.attr("aria-label") }
                 .ifEmpty { img?.attr("alt").orEmpty() }
                 .ifEmpty { anchor.text() }
                 .trim()
 
-            if (title.length >= 4 && thumb.isNotEmpty()) {
+            if (title.length >= 2 && (thumb.isNotEmpty() || href.contains("/watch/") || href.contains("/movie/") || href.contains("/tv/"))) {
                 results.add(VideoItem(title, href, thumb))
             }
         }
 
-        results.take(60)
+        return results.take(60)
     }
 
-    /**
-     * Opens a selected video page and extracts a playable .m3u8, .mpd, or .mp4 stream
-     */
-    suspend fun resolvePlayableStream(videoPageUrl: String): ResolvedStream? = withContext(Dispatchers.IO) {
+    suspend fun resolvePlayableStream(videoPageUrl: String): ResolvedStream? {
         if (videoPageUrl.matches(Regex(".*\\.(m3u8|mpd|mp4)(\\?.*)?$", RegexOption.IGNORE_CASE))) {
-            return@withContext ResolvedStream(videoPageUrl, videoPageUrl)
+            return ResolvedStream(videoPageUrl, videoPageUrl)
         }
 
-        val doc = Jsoup.connect(videoPageUrl).userAgent(USER_AGENT).timeout(15000).get()
-
-        // 1. Direct <video> or <source> tag
-        doc.select("video[src], video source[src]").firstOrNull()?.absUrl("src")?.let {
-            if (it.isNotEmpty()) return@withContext ResolvedStream(it, videoPageUrl)
-        }
-
-        // 2. OpenGraph video meta tag
-        doc.selectFirst("meta[property=og:video], meta[property=og:video:url]")?.attr("content")?.let {
-            if (it.matches(Regex(".*\\.(m3u8|mpd|mp4)(\\?.*)?$", RegexOption.IGNORE_CASE))) {
-                return@withContext ResolvedStream(it, videoPageUrl)
+        // 1. Try fast static Jsoup scan
+        val staticStream = withContext(Dispatchers.IO) {
+            try {
+                val doc = Jsoup.connect(videoPageUrl).userAgent(USER_AGENT).timeout(10000).get()
+                doc.select("video[src], video source[src]").firstOrNull()?.absUrl("src")?.let {
+                    if (it.isNotEmpty()) return@withContext ResolvedStream(it, videoPageUrl)
+                }
+                val streamRegex = Regex("""https?://[^\s"'<>\\]+\.(?:m3u8|mpd|mp4)(?:\?[^\s"'<>\\]*)?""", RegexOption.IGNORE_CASE)
+                val match = streamRegex.find(doc.html())?.value?.replace("\\/", "/")
+                if (match != null) return@withContext ResolvedStream(match, videoPageUrl)
+                null
+            } catch (_: Exception) {
+                null
             }
         }
+        if (staticStream != null) return staticStream
 
-        // 3. Regex scan raw HTML/scripts for HLS (.m3u8) or MP4 stream URLs
-        val html = doc.html()
-        val streamRegex = Regex("""https?://[^\s"'<>\\]+\.(?:m3u8|mpd|mp4)(?:\?[^\s"'<>\\]*)?""", RegexOption.IGNORE_CASE)
-        val match = streamRegex.find(html)?.value?.replace("\\/", "/")
-        if (match != null) {
-            return@withContext ResolvedStream(match, videoPageUrl)
+        // 2. Intercept live network requests in headless WebView for JS-injected players
+        val ctx = appContext ?: return null
+        return interceptStreamWithWebView(ctx, videoPageUrl)
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private suspend fun fetchRenderedHtmlWithWebView(context: Context, targetUrl: String): String? {
+        return withTimeoutOrNull(18000L) {
+            withContext(Dispatchers.Main) {
+                suspendCancellableCoroutine { cont ->
+                    val webView = WebView(context).apply {
+                        settings.javaScriptEnabled = true
+                        settings.domStorageEnabled = true
+                        settings.userAgentString = USER_AGENT
+                        settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                        settings.blockNetworkImage = true
+                    }
+
+                    val mainHandler = Handler(Looper.getMainLooper())
+                    var finished = false
+
+                    fun complete(html: String?) {
+                        if (!finished && cont.isActive) {
+                            finished = true
+                            webView.stopLoading()
+                            webView.destroy()
+                            cont.resume(html)
+                        }
+                    }
+
+                    webView.webViewClient = object : WebViewClient() {
+                        override fun onPageFinished(view: WebView?, url: String?) {
+                            // Wait 2.5s after initial load so SvelteKit/SPA hydrates movie cards
+                            mainHandler.postDelayed({
+                                if (!finished && cont.isActive) {
+                                    webView.evaluateJavascript("document.documentElement.outerHTML") { raw ->
+                                        val unescaped = try {
+                                            JSONArray("[$raw]").getString(0)
+                                        } catch (_: Exception) {
+                                            raw
+                                        }
+                                        complete(unescaped)
+                                    }
+                                }
+                            }, 2500L)
+                        }
+                    }
+
+                    cont.invokeOnCancellation {
+                        mainHandler.post {
+                            webView.stopLoading()
+                            webView.destroy()
+                        }
+                    }
+
+                    webView.loadUrl(targetUrl)
+                }
+            }
         }
+    }
 
-        // 4. Follow embedded iframe player one level deep
-        val iframeSrc = doc.selectFirst("iframe[src]")?.absUrl("src")
-        if (!iframeSrc.isNullOrEmpty() && iframeSrc != videoPageUrl) {
-            return@withContext resolvePlayableStream(iframeSrc)
+    @SuppressLint("SetJavaScriptEnabled")
+    private suspend fun interceptStreamWithWebView(context: Context, targetUrl: String): ResolvedStream? {
+        return withTimeoutOrNull(22000L) {
+            withContext(Dispatchers.Main) {
+                suspendCancellableCoroutine { cont ->
+                    val webView = WebView(context).apply {
+                        settings.javaScriptEnabled = true
+                        settings.domStorageEnabled = true
+                        settings.mediaPlaybackRequiresUserGesture = false
+                        settings.userAgentString = USER_AGENT
+                        settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                        settings.blockNetworkImage = true
+                    }
+
+                    val mainHandler = Handler(Looper.getMainLooper())
+                    var finished = false
+
+                    fun complete(stream: ResolvedStream?) {
+                        if (!finished && cont.isActive) {
+                            finished = true
+                            mainHandler.post {
+                                webView.stopLoading()
+                                webView.destroy()
+                            }
+                            cont.resume(stream)
+                        }
+                    }
+
+                    webView.webViewClient = object : WebViewClient() {
+                        override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                            super.onPageStarted(view, url, favicon)
+                        }
+
+                        override fun shouldInterceptRequest(
+                            view: WebView?,
+                            request: WebResourceRequest?
+                        ): WebResourceResponse? {
+                            val reqUrl = request?.url?.toString().orEmpty()
+                            if (reqUrl.matches(Regex(".*\\.(m3u8|mpd|mp4)(\\?.*)?$", RegexOption.IGNORE_CASE)) ||
+                                reqUrl.contains("/master.m3u8", ignoreCase = true) ||
+                                reqUrl.contains("/playlist.m3u8", ignoreCase = true)
+                            ) {
+                                val referer = request?.requestHeaders?.get("Referer") ?: targetUrl
+                                complete(ResolvedStream(reqUrl, referer))
+                            }
+                            return super.shouldInterceptRequest(view, request)
+                        }
+
+                        override fun onPageFinished(view: WebView?, url: String?) {
+                            // Auto-click play buttons inside the page/iframes to trigger stream request
+                            mainHandler.postDelayed({
+                                if (!finished && cont.isActive) {
+                                    webView.evaluateJavascript(
+                                        """
+                                        (function() {
+                                            var btn = document.querySelector('button[aria-label*="Play" i], .play-btn, .vjs-big-play-button, video');
+                                            if (btn) btn.click();
+                                        })();
+                                        """.trimIndent(),
+                                        null
+                                    )
+                                }
+                            }, 2000L)
+                        }
+                    }
+
+                    webView.webChromeClient = WebChromeClient()
+
+                    cont.invokeOnCancellation {
+                        mainHandler.post {
+                            webView.stopLoading()
+                            webView.destroy()
+                        }
+                    }
+
+                    webView.loadUrl(targetUrl)
+                }
+            }
         }
-
-        null
     }
 
     fun normalizeUrl(input: String): String {
