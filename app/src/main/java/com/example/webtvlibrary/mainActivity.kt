@@ -118,7 +118,8 @@ fun FastWebTvApp() {
     var activeStream by remember { mutableStateOf<ResolvedStream?>(null) }
     var selectedSeries by remember { mutableStateOf<MediaItemCard?>(null) }
     var streamTarget by remember { mutableStateOf<StreamTarget?>(null) }
-    var resolvedWatchUrl by remember { mutableStateOf<String?>(null) }
+    var candidateWatchUrls by remember { mutableStateOf<List<String>>(emptyList()) }
+    var activeUrlIndex by remember { mutableIntStateOf(0) }
     var lookupStatus by remember { mutableStateOf("") }
     var revealWebPlayer by remember { mutableStateOf(false) }
 
@@ -167,15 +168,16 @@ fun FastWebTvApp() {
         isCatalogLoading = false
     }
 
-    // Resolve IMDb ID to TMDB ID whenever a streamTarget is chosen
+    // Fast Cinemeta moviedb_id resolution + TV route fallback timer
     LaunchedEffect(streamTarget) {
         val target = streamTarget ?: return@LaunchedEffect
-        resolvedWatchUrl = null
+        candidateWatchUrls = emptyList()
+        activeUrlIndex = 0
         revealWebPlayer = false
-        lookupStatus = "Finding stream for ${target.item.title}..."
+        lookupStatus = "Finding stream ID for ${target.item.title}..."
 
         val tmdbId = withContext(Dispatchers.IO) {
-            convertImdbToTmdbId(target.item.id, target.item.mediaType)
+            resolveTmdbIdFast(target.item.id, target.item.mediaType)
         }
 
         if (tmdbId == null) {
@@ -185,11 +187,25 @@ fun FastWebTvApp() {
             return@LaunchedEffect
         }
 
-        lookupStatus = "Loading video stream..."
-        resolvedWatchUrl = if (target.item.mediaType == "series") {
-            "https://cinejoy.pk/watch/tv/$tmdbId/${target.season}/${target.episode}"
+        val urls = if (target.item.mediaType == "series") {
+            listOf(
+                "https://cinejoy.pk/watch/tv/$tmdbId/${target.season}/${target.episode}",
+                "https://cinejoy.pk/watch/tv/$tmdbId?season=${target.season}&episode=${target.episode}"
+            )
         } else {
-            "https://cinejoy.pk/watch/movie/$tmdbId"
+            listOf("https://cinejoy.pk/watch/movie/$tmdbId")
+        }
+
+        candidateWatchUrls = urls
+        lookupStatus = "Connecting to stream server..."
+
+        // If TV primary route doesn't fire within 13 seconds, switch to query-param route automatically
+        if (urls.size > 1) {
+            delay(13_000)
+            if (streamTarget == target && activeStream == null && activeUrlIndex == 0) {
+                lookupStatus = "Trying alternate episode route..."
+                activeUrlIndex = 1
+            }
         }
     }
 
@@ -218,7 +234,7 @@ fun FastWebTvApp() {
             onBack = {
                 activeStream = null
                 streamTarget = null
-                resolvedWatchUrl = null
+                candidateWatchUrls = emptyList()
                 revealWebPlayer = false
                 refreshContinueWatching()
             }
@@ -226,7 +242,7 @@ fun FastWebTvApp() {
         return
     }
 
-    // 2. Masked Stream Extractor Screen (Dark loading overlay hides white flash & website UI)
+    // 2. Masked Stream Extractor Screen (Dark overlay + Auto-Server Switcher)
     val activeTarget = streamTarget
     if (activeTarget != null) {
         BackHandler {
@@ -234,7 +250,7 @@ fun FastWebTvApp() {
                 revealWebPlayer = false
             } else {
                 streamTarget = null
-                resolvedWatchUrl = null
+                candidateWatchUrls = emptyList()
             }
         }
 
@@ -243,44 +259,45 @@ fun FastWebTvApp() {
                 .fillMaxSize()
                 .background(Color(0xFF0D0F14))
         ) {
-            val urlToLoad = resolvedWatchUrl
+            val urlToLoad = candidateWatchUrls.getOrNull(activeUrlIndex)
 
-            // Underlying WebView kept invisible (alpha 0.01f) unless user taps "Switch Server"
             if (urlToLoad != null) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .alpha(if (revealWebPlayer) 1f else 0.01f)
-                ) {
-                    InteractiveStreamSniffer(
-                        targetUrl = urlToLoad,
-                        showDebugBar = revealWebPlayer,
-                        onStreamFound = { streamUrl, referer, origin ->
-                            val pKey = if (activeTarget.item.mediaType == "series") {
-                                "${activeTarget.item.id}_s${activeTarget.season}_e${activeTarget.episode}"
-                            } else {
-                                activeTarget.item.id
+                key(urlToLoad) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .alpha(if (revealWebPlayer) 1f else 0.01f)
+                    ) {
+                        InteractiveStreamSniffer(
+                            targetUrl = urlToLoad,
+                            showDebugBar = revealWebPlayer,
+                            onStatusUpdate = { status -> lookupStatus = status },
+                            onStreamFound = { streamUrl, referer, origin ->
+                                val pKey = if (activeTarget.item.mediaType == "series") {
+                                    "${activeTarget.item.id}_s${activeTarget.season}_e${activeTarget.episode}"
+                                } else {
+                                    activeTarget.item.id
+                                }
+                                val sub = if (activeTarget.item.mediaType == "series") {
+                                    "Season ${activeTarget.season} • Episode ${activeTarget.episode}"
+                                } else {
+                                    "Movie"
+                                }
+                                activeStream = ResolvedStream(
+                                    streamUrl = streamUrl,
+                                    referer = referer,
+                                    origin = origin,
+                                    progressKey = pKey,
+                                    title = activeTarget.item.title,
+                                    subtitle = sub,
+                                    startPositionMs = activeTarget.resumePositionMs
+                                )
                             }
-                            val sub = if (activeTarget.item.mediaType == "series") {
-                                "Season ${activeTarget.season} • Episode ${activeTarget.episode}"
-                            } else {
-                                "Movie"
-                            }
-                            activeStream = ResolvedStream(
-                                streamUrl = streamUrl,
-                                referer = referer,
-                                origin = origin,
-                                progressKey = pKey,
-                                title = activeTarget.item.title,
-                                subtitle = sub,
-                                startPositionMs = activeTarget.resumePositionMs
-                            )
-                        }
-                    )
+                        )
+                    }
                 }
             }
 
-            // Full-screen dark loading mask that completely hides website UI and white flashes
             if (!revealWebPlayer) {
                 Box(
                     modifier = Modifier
@@ -340,7 +357,7 @@ fun FastWebTvApp() {
                             OutlinedButton(
                                 onClick = {
                                     streamTarget = null
-                                    resolvedWatchUrl = null
+                                    candidateWatchUrls = emptyList()
                                 },
                                 border = BorderStroke(1.dp, Color(0xFF374151))
                             ) {
@@ -350,7 +367,6 @@ fun FastWebTvApp() {
                     }
                 }
             } else {
-                // Floating Hide button when user manually reveals the server switcher
                 Button(
                     onClick = { revealWebPlayer = false },
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xCC1F2937)),
@@ -909,11 +925,58 @@ fun MediaRow(
 fun InteractiveStreamSniffer(
     targetUrl: String,
     showDebugBar: Boolean = false,
+    onStatusUpdate: (String) -> Unit = {},
     onStreamFound: (streamUrl: String, referer: String, origin: String) -> Unit
 ) {
     var captured by remember { mutableStateOf(false) }
     var lastUrlSeen by remember { mutableStateOf("Loading page...") }
     var webViewInstance by remember { mutableStateOf<WebView?>(null) }
+
+    // Background auto-clicker & server cycler if initial server doesn't start playing
+    LaunchedEffect(targetUrl) {
+        var serverIndex = 1
+        while (!captured) {
+            delay(5_000)
+            if (captured) break
+            val wv = webViewInstance ?: continue
+
+            // Step 1: Click any play overlay button inside the page
+            val clickPlayJs = """
+                (function() {
+                    var btns = document.querySelectorAll('button, [role="button"], .play-btn, .vjs-big-play-button');
+                    for (var i = 0; i < btns.length; i++) {
+                        var t = (btns[i].innerText || btns[i].getAttribute('aria-label') || '').toLowerCase();
+                        if (t.includes('play') || btns[i].className.toString().toLowerCase().includes('play')) {
+                            btns[i].click();
+                        }
+                    }
+                })();
+            """.trimIndent()
+            wv.evaluateJavascript(clickPlayJs, null)
+
+            delay(3_000)
+            if (captured) break
+
+            // Step 2: Cycle to the next server tab on the page
+            onStatusUpdate("Trying server ${serverIndex + 1}...")
+            val switchServerJs = """
+                (function() {
+                    var candidates = Array.from(document.querySelectorAll('button, a, li, div[role="tab"]')).filter(function(el) {
+                        var txt = (el.innerText || '').trim().toLowerCase();
+                        return (txt.includes('server') || txt.includes('vidsrc') || txt.includes('embed') || txt.includes('player') || /^s\d+$/.test(txt)) && txt.length < 30;
+                    });
+                    if (candidates.length > 1) {
+                        var target = candidates[$serverIndex % candidates.length];
+                        target.click();
+                        return target.innerText;
+                    }
+                    return '';
+                })();
+            """.trimIndent()
+            wv.evaluateJavascript(switchServerJs, null)
+            serverIndex++
+        }
+    }
 
     Column(modifier = Modifier.fillMaxSize()) {
         if (showDebugBar) {
@@ -1135,21 +1198,44 @@ object WatchHistoryStore {
     }
 }
 
-private fun convertImdbToTmdbId(rawId: String, mediaType: String): String? {
+private fun resolveTmdbIdFast(rawId: String, mediaType: String): String? {
     if (!rawId.startsWith("tt")) return rawId
+
+    // 1. Primary: Instant Cinemeta meta lookup (returns moviedb_id in ~200ms)
+    val cinemetaType = if (mediaType == "series") "series" else "movie"
+    val cinemetaUrl = "https://v3-cinemeta.strem.io/meta/$cinemetaType/$rawId.json"
+    val conn = (URL(cinemetaUrl).openConnection() as HttpURLConnection).apply {
+        connectTimeout = 5000
+        readTimeout = 5000
+        setRequestProperty("User-Agent", "Mozilla/5.0")
+    }
+    try {
+        val text = conn.inputStream.bufferedReader().use { it.readText() }
+        val meta = JSONObject(text).optJSONObject("meta")
+        val moviedbId = meta?.optString("moviedb_id", "")?.trim().orEmpty()
+        if (moviedbId.isNotEmpty() && moviedbId != "null") {
+            return moviedbId
+        }
+    } catch (_: Exception) {
+        // Fall through to Wikidata SPARQL backup
+    } finally {
+        conn.disconnect()
+    }
+
+    // 2. Fallback: Wikidata SPARQL lookup
     val tmdbProp = if (mediaType == "series") "wdt:P4983" else "wdt:P4947"
     val sparql = "SELECT ?tmdb WHERE { ?item wdt:P345 \"$rawId\" . ?item $tmdbProp ?tmdb . } LIMIT 1"
     val queryUrl = "https://query.wikidata.org/sparql?format=json&query=" + URLEncoder.encode(sparql, "UTF-8")
 
-    val connection = (URL(queryUrl).openConnection() as HttpURLConnection).apply {
-        connectTimeout = 8000
-        readTimeout = 8000
+    val wikiConn = (URL(queryUrl).openConnection() as HttpURLConnection).apply {
+        connectTimeout = 6000
+        readTimeout = 6000
         setRequestProperty("Accept", "application/sparql-results+json")
         setRequestProperty("User-Agent", "WebTVLibrary/1.0")
     }
 
     return try {
-        val text = connection.inputStream.bufferedReader().use { it.readText() }
+        val text = wikiConn.inputStream.bufferedReader().use { it.readText() }
         val bindings = JSONObject(text)
             .getJSONObject("results")
             .getJSONArray("bindings")
@@ -1161,7 +1247,7 @@ private fun convertImdbToTmdbId(rawId: String, mediaType: String): String? {
     } catch (_: Exception) {
         null
     } finally {
-        connection.disconnect()
+        wikiConn.disconnect()
     }
 }
 
