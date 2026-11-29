@@ -1,6 +1,7 @@
 package com.example.webtvlibrary
 
 import android.annotation.SuppressLint
+import android.content.Context
 import android.os.Bundle
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -25,11 +26,11 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -41,6 +42,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.net.HttpURLConnection
@@ -49,7 +51,11 @@ import java.net.URLEncoder
 
 data class ResolvedStream(
     val streamUrl: String,
-    val referer: String
+    val referer: String,
+    val progressKey: String,
+    val title: String,
+    val subtitle: String,
+    val startPositionMs: Long
 )
 
 data class MediaItemCard(
@@ -57,6 +63,33 @@ data class MediaItemCard(
     val title: String,
     val posterUrl: String,
     val mediaType: String // "movie" or "series"
+)
+
+data class EpisodeItem(
+    val season: Int,
+    val episode: Int,
+    val title: String,
+    val thumbnail: String
+)
+
+data class WatchProgress(
+    val id: String,
+    val title: String,
+    val posterUrl: String,
+    val mediaType: String,
+    val season: Int,
+    val episode: Int,
+    val positionMs: Long,
+    val durationMs: Long,
+    val updatedAt: Long
+)
+
+data class StreamTarget(
+    val item: MediaItemCard,
+    val season: Int = 1,
+    val episode: Int = 1,
+    val episodeTitle: String = "",
+    val resumePositionMs: Long = 0L
 )
 
 class MainActivity : ComponentActivity() {
@@ -77,23 +110,32 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 fun FastWebTvApp() {
-    var activeStream by remember { mutableStateOf<ResolvedStream?>(null) }
-    var resolvingItem by remember { mutableStateOf<MediaItemCard?>(null) }
-    var resolvedWatchUrl by remember { mutableStateOf<String?>(null) }
-    var resolverStatus by remember { mutableStateOf("") }
-    var searchQuery by remember { mutableStateOf("") }
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
 
+    var activeStream by remember { mutableStateOf<ResolvedStream?>(null) }
+    var selectedSeries by remember { mutableStateOf<MediaItemCard?>(null) }
+    var streamTarget by remember { mutableStateOf<StreamTarget?>(null) }
+    var resolvedWatchUrl by remember { mutableStateOf<String?>(null) }
+    var lookupStatus by remember { mutableStateOf("") }
+
+    var searchQuery by remember { mutableStateOf("") }
     var popularMovies by remember { mutableStateOf<List<MediaItemCard>>(emptyList()) }
     var featuredMovies by remember { mutableStateOf<List<MediaItemCard>>(emptyList()) }
     var popularTv by remember { mutableStateOf<List<MediaItemCard>>(emptyList()) }
     var searchMovies by remember { mutableStateOf<List<MediaItemCard>>(emptyList()) }
     var searchTv by remember { mutableStateOf<List<MediaItemCard>>(emptyList()) }
+    var continueWatching by remember { mutableStateOf<List<WatchProgress>>(emptyList()) }
+
     var isCatalogLoading by remember { mutableStateOf(true) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
 
-    val scope = rememberCoroutineScope()
+    fun refreshContinueWatching() {
+        continueWatching = WatchHistoryStore.getAll(context)
+    }
 
     LaunchedEffect(Unit) {
+        refreshContinueWatching()
         withContext(Dispatchers.IO) {
             val moviesDeferred = async {
                 runCatching {
@@ -122,222 +164,617 @@ fun FastWebTvApp() {
         isCatalogLoading = false
     }
 
-    // Step 1 when user clicks a poster: Convert IMDb ID (tt...) to numeric TMDB ID for cinejoy.pk
-    LaunchedEffect(resolvingItem) {
-        val target = resolvingItem ?: return@LaunchedEffect
+    // Resolve IMDb ID to TMDB ID whenever a streamTarget is chosen
+    LaunchedEffect(streamTarget) {
+        val target = streamTarget ?: return@LaunchedEffect
         resolvedWatchUrl = null
-        resolverStatus = "Looking up ${target.title}..."
+        lookupStatus = "Looking up ${target.item.title}..."
 
         val tmdbId = withContext(Dispatchers.IO) {
-            convertImdbToTmdbId(target.id, target.mediaType)
+            convertImdbToTmdbId(target.item.id, target.item.mediaType)
         }
 
         if (tmdbId == null) {
-            resolverStatus = "Could not find stream ID for ${target.title}"
+            lookupStatus = "Could not match ${target.item.title} to stream catalog."
             delay(2000)
-            resolvingItem = null
+            streamTarget = null
             return@LaunchedEffect
         }
 
-        resolverStatus = "Extracting stream for ${target.title}..."
-        resolvedWatchUrl = if (target.mediaType == "series") {
-            "https://cinejoy.pk/watch/tv/$tmdbId/1/1"
+        resolvedWatchUrl = if (target.item.mediaType == "series") {
+            "https://cinejoy.pk/watch/tv/$tmdbId/${target.season}/${target.episode}"
         } else {
             "https://cinejoy.pk/watch/movie/$tmdbId"
         }
-
-        // Safety timeout after 20 seconds so it never hangs forever
-        delay(20_000)
-        if (resolvingItem == target && activeStream == null) {
-            resolverStatus = "No playable stream responded for ${target.title}"
-            delay(2000)
-            resolvingItem = null
-            resolvedWatchUrl = null
-        }
     }
 
+    // 1. Native ExoPlayer Screen
     val currentStream = activeStream
     if (currentStream != null) {
         VideoPlayerScreen(
             stream = currentStream,
+            onProgressUpdate = { posMs, durMs ->
+                val target = streamTarget ?: return@VideoPlayerScreen
+                WatchHistoryStore.save(
+                    context = context,
+                    progress = WatchProgress(
+                        id = target.item.id,
+                        title = target.item.title,
+                        posterUrl = target.item.posterUrl,
+                        mediaType = target.item.mediaType,
+                        season = target.season,
+                        episode = target.episode,
+                        positionMs = posMs,
+                        durationMs = durMs,
+                        updatedAt = System.currentTimeMillis()
+                    )
+                )
+            },
             onBack = {
                 activeStream = null
-                resolvingItem = null
+                streamTarget = null
                 resolvedWatchUrl = null
+                refreshContinueWatching()
             }
         )
         return
     }
 
-    if (resolvingItem != null) {
+    // 2. Interactive Server & Stream Extractor Screen (visible so user can switch servers / click Play)
+    val activeTarget = streamTarget
+    if (activeTarget != null) {
         BackHandler {
-            resolvingItem = null
+            streamTarget = null
             resolvedWatchUrl = null
         }
-    }
 
-    Box(modifier = Modifier.fillMaxSize()) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = 32.dp, vertical = 20.dp)
+                .background(Color(0xFF0D0F14))
         ) {
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Color(0xFF161B26))
+                    .padding(horizontal = 24.dp, vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Text(
-                    text = "WebTV Library",
-                    color = Color.White,
-                    fontSize = 26.sp,
-                    fontWeight = FontWeight.Bold
-                )
-
-                OutlinedTextField(
-                    value = searchQuery,
-                    onValueChange = { query ->
-                        searchQuery = query
-                        scope.launch(Dispatchers.IO) {
-                            val trimmed = query.trim()
-                            if (trimmed.length >= 2) {
-                                delay(300) // Debounce typing
-                                if (searchQuery.trim() != trimmed) return@launch
-                                val encoded = URLEncoder.encode(trimmed, "UTF-8")
-
-                                val mDeferred = async {
-                                    runCatching {
-                                        fetchCinemetaCatalog(
-                                            "https://v3-cinemeta.strem.io/catalog/movie/top/search=$encoded.json",
-                                            "movie"
-                                        )
-                                    }.getOrDefault(emptyList())
-                                }
-                                val tvDeferred = async {
-                                    runCatching {
-                                        fetchCinemetaCatalog(
-                                            "https://v3-cinemeta.strem.io/catalog/series/top/search=$encoded.json",
-                                            "series"
-                                        )
-                                    }.getOrDefault(emptyList())
-                                }
-
-                                searchMovies = mDeferred.await()
-                                searchTv = tvDeferred.await()
-                            } else {
-                                searchMovies = emptyList()
-                                searchTv = emptyList()
-                            }
-                        }
-                    },
-                    placeholder = { Text("Search movies & TV...", color = Color.Gray) },
-                    singleLine = true,
-                    modifier = Modifier.width(340.dp),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedTextColor = Color.White,
-                        unfocusedTextColor = Color.White,
-                        focusedBorderColor = Color(0xFF3B82F6),
-                        unfocusedBorderColor = Color.DarkGray
+                Column(modifier = Modifier.weight(1f)) {
+                    val label = if (activeTarget.item.mediaType == "series") {
+                        "${activeTarget.item.title} — S${activeTarget.season} E${activeTarget.episode}"
+                    } else {
+                        activeTarget.item.title
+                    }
+                    Text(
+                        text = label,
+                        color = Color.White,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
-                )
+                    Text(
+                        text = if (resolvedWatchUrl == null) {
+                            lookupStatus
+                        } else {
+                            "Select a server or press Play below — native player launches automatically once stream starts"
+                        },
+                        color = Color(0xFF93C5FD),
+                        fontSize = 13.sp
+                    )
+                }
+
+                Button(
+                    onClick = {
+                        streamTarget = null
+                        resolvedWatchUrl = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF374151))
+                ) {
+                    Text("Cancel", color = Color.White)
+                }
             }
 
-            Spacer(modifier = Modifier.height(20.dp))
-
-            when {
-                isCatalogLoading -> {
-                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        CircularProgressIndicator(color = Color(0xFF3B82F6))
-                    }
+            val urlToLoad = resolvedWatchUrl
+            if (urlToLoad == null) {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(color = Color(0xFF3B82F6))
                 }
-                errorMessage != null -> {
-                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        Text(
-                            text = errorMessage ?: "Failed to load catalog",
-                            color = Color(0xFFF87171),
-                            fontSize = 18.sp
+            } else {
+                InteractiveStreamSniffer(
+                    targetUrl = urlToLoad,
+                    onStreamFound = { streamUrl, referer ->
+                        val pKey = if (activeTarget.item.mediaType == "series") {
+                            "${activeTarget.item.id}_s${activeTarget.season}_e${activeTarget.episode}"
+                        } else {
+                            activeTarget.item.id
+                        }
+                        val sub = if (activeTarget.item.mediaType == "series") {
+                            "Season ${activeTarget.season} • Episode ${activeTarget.episode}"
+                        } else {
+                            "Movie"
+                        }
+                        activeStream = ResolvedStream(
+                            streamUrl = streamUrl,
+                            referer = referer,
+                            progressKey = pKey,
+                            title = activeTarget.item.title,
+                            subtitle = sub,
+                            startPositionMs = activeTarget.resumePositionMs
                         )
                     }
+                )
+            }
+        }
+        return
+    }
+
+    // 3. TV Series Season & Episode Picker Screen
+    val series = selectedSeries
+    if (series != null) {
+        BackHandler { selectedSeries = null }
+        SeriesDetailScreen(
+            series = series,
+            savedProgress = WatchHistoryStore.getForId(context, series.id),
+            onBack = { selectedSeries = null },
+            onPlayEpisode = { season, episode, epTitle, resumeMs ->
+                streamTarget = StreamTarget(
+                    item = series,
+                    season = season,
+                    episode = episode,
+                    episodeTitle = epTitle,
+                    resumePositionMs = resumeMs
+                )
+            }
+        )
+        return
+    }
+
+    // 4. Main Home & Search Catalog Screen
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = 32.dp, vertical = 20.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = "WebTV Library",
+                color = Color.White,
+                fontSize = 26.sp,
+                fontWeight = FontWeight.Bold
+            )
+
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = { query ->
+                    searchQuery = query
+                    scope.launch(Dispatchers.IO) {
+                        val trimmed = query.trim()
+                        if (trimmed.length >= 2) {
+                            delay(300)
+                            if (searchQuery.trim() != trimmed) return@launch
+                            val encoded = URLEncoder.encode(trimmed, "UTF-8")
+
+                            val mDeferred = async {
+                                runCatching {
+                                    fetchCinemetaCatalog(
+                                        "https://v3-cinemeta.strem.io/catalog/movie/top/search=$encoded.json",
+                                        "movie"
+                                    )
+                                }.getOrDefault(emptyList())
+                            }
+                            val tvDeferred = async {
+                                runCatching {
+                                    fetchCinemetaCatalog(
+                                        "https://v3-cinemeta.strem.io/catalog/series/top/search=$encoded.json",
+                                        "series"
+                                    )
+                                }.getOrDefault(emptyList())
+                            }
+
+                            searchMovies = mDeferred.await()
+                            searchTv = tvDeferred.await()
+                        } else {
+                            searchMovies = emptyList()
+                            searchTv = emptyList()
+                        }
+                    }
+                },
+                placeholder = { Text("Search movies & TV...", color = Color.Gray) },
+                singleLine = true,
+                modifier = Modifier.width(340.dp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedTextColor = Color.White,
+                    unfocusedTextColor = Color.White,
+                    focusedBorderColor = Color(0xFF3B82F6),
+                    unfocusedBorderColor = Color.DarkGray
+                )
+            )
+        }
+
+        Spacer(modifier = Modifier.height(20.dp))
+
+        when {
+            isCatalogLoading -> {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(color = Color(0xFF3B82F6))
                 }
-                else -> {
-                    LazyColumn(
-                        verticalArrangement = Arrangement.spacedBy(24.dp),
-                        modifier = Modifier.fillMaxSize()
-                    ) {
-                        if (searchMovies.isNotEmpty()) {
-                            item {
-                                MediaRow(title = "Movie Search Results", items = searchMovies) { selected ->
-                                    resolvingItem = selected
+            }
+            errorMessage != null -> {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Text(
+                        text = errorMessage ?: "Failed to load catalog",
+                        color = Color(0xFFF87171),
+                        fontSize = 18.sp
+                    )
+                }
+            }
+            else -> {
+                LazyColumn(
+                    verticalArrangement = Arrangement.spacedBy(24.dp),
+                    modifier = Modifier.fillMaxSize()
+                ) {
+                    if (continueWatching.isNotEmpty() && searchQuery.isBlank()) {
+                        item {
+                            ContinueWatchingRow(
+                                items = continueWatching,
+                                onResume = { prog ->
+                                    val card = MediaItemCard(
+                                        id = prog.id,
+                                        title = prog.title,
+                                        posterUrl = prog.posterUrl,
+                                        mediaType = prog.mediaType
+                                    )
+                                    streamTarget = StreamTarget(
+                                        item = card,
+                                        season = prog.season,
+                                        episode = prog.episode,
+                                        resumePositionMs = prog.positionMs
+                                    )
                                 }
+                            )
+                        }
+                    }
+                    if (searchMovies.isNotEmpty()) {
+                        item {
+                            MediaRow(title = "Movie Search Results", items = searchMovies) { selected ->
+                                val saved = WatchHistoryStore.getForId(context, selected.id)
+                                streamTarget = StreamTarget(
+                                    item = selected,
+                                    resumePositionMs = saved?.positionMs ?: 0L
+                                )
                             }
                         }
-                        if (searchTv.isNotEmpty()) {
-                            item {
-                                MediaRow(title = "TV Show Search Results", items = searchTv) { selected ->
-                                    resolvingItem = selected
-                                }
+                    }
+                    if (searchTv.isNotEmpty()) {
+                        item {
+                            MediaRow(title = "TV Show Search Results", items = searchTv) { selected ->
+                                selectedSeries = selected
                             }
                         }
-                        if (popularMovies.isNotEmpty()) {
-                            item {
-                                MediaRow(title = "Popular Movies", items = popularMovies) { selected ->
-                                    resolvingItem = selected
-                                }
+                    }
+                    if (popularMovies.isNotEmpty()) {
+                        item {
+                            MediaRow(title = "Popular Movies", items = popularMovies) { selected ->
+                                val saved = WatchHistoryStore.getForId(context, selected.id)
+                                streamTarget = StreamTarget(
+                                    item = selected,
+                                    resumePositionMs = saved?.positionMs ?: 0L
+                                )
                             }
                         }
-                        if (featuredMovies.isNotEmpty()) {
-                            item {
-                                MediaRow(title = "Top Rated Movies", items = featuredMovies) { selected ->
-                                    resolvingItem = selected
-                                }
+                    }
+                    if (featuredMovies.isNotEmpty()) {
+                        item {
+                            MediaRow(title = "Top Rated Movies", items = featuredMovies) { selected ->
+                                val saved = WatchHistoryStore.getForId(context, selected.id)
+                                streamTarget = StreamTarget(
+                                    item = selected,
+                                    resumePositionMs = saved?.positionMs ?: 0L
+                                )
                             }
                         }
-                        if (popularTv.isNotEmpty()) {
-                            item {
-                                MediaRow(title = "Popular TV Shows", items = popularTv) { selected ->
-                                    resolvingItem = selected
-                                }
+                    }
+                    if (popularTv.isNotEmpty()) {
+                        item {
+                            MediaRow(title = "Popular TV Shows", items = popularTv) { selected ->
+                                selectedSeries = selected
                             }
                         }
                     }
                 }
             }
         }
+    }
+}
 
-        // Stream Sniffer Overlay + Full-Sized Hidden WebView so player iframes initialize properly
-        val target = resolvingItem
-        if (target != null) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color(0xE6000000)),
-                contentAlignment = Alignment.Center
-            ) {
-                val watchUrl = resolvedWatchUrl
-                if (watchUrl != null) {
-                    HeadlessStreamSniffer(
-                        targetUrl = watchUrl,
-                        onStreamFound = { stream ->
-                            resolvingItem = null
-                            resolvedWatchUrl = null
-                            activeStream = stream
+@Composable
+fun SeriesDetailScreen(
+    series: MediaItemCard,
+    savedProgress: WatchProgress?,
+    onBack: () -> Unit,
+    onPlayEpisode: (season: Int, episode: Int, title: String, resumeMs: Long) -> Unit
+) {
+    var episodes by remember { mutableStateOf<List<EpisodeItem>>(emptyList()) }
+    var selectedSeason by remember { mutableIntStateOf(savedProgress?.season ?: 1) }
+    var isLoading by remember { mutableStateOf(true) }
+
+    LaunchedEffect(series.id) {
+        val fetched = withContext(Dispatchers.IO) {
+            fetchSeriesEpisodes(series.id)
+        }
+        episodes = fetched
+        val availableSeasons = fetched.map { it.season }.distinct().sorted()
+        if (availableSeasons.isNotEmpty() && selectedSeason !in availableSeasons) {
+            selectedSeason = availableSeasons.first()
+        }
+        isLoading = false
+    }
+
+    val seasons = remember(episodes) {
+        episodes.map { it.season }.distinct().sorted()
+    }
+    val seasonEpisodes = remember(episodes, selectedSeason) {
+        episodes.filter { it.season == selectedSeason }.sortedBy { it.episode }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xFF0D0F14))
+            .padding(horizontal = 32.dp, vertical = 20.dp)
+    ) {
+        // Header with Poster, Title, Resume button, Back button
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                if (series.posterUrl.isNotEmpty()) {
+                    AsyncImage(
+                        model = series.posterUrl,
+                        contentDescription = series.title,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .width(70.dp)
+                            .height(100.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                    )
+                    Spacer(modifier = Modifier.width(16.dp))
+                }
+                Column {
+                    Text(
+                        text = series.title,
+                        color = Color.White,
+                        fontSize = 24.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        if (savedProgress != null) {
+                            Button(
+                                onClick = {
+                                    onPlayEpisode(
+                                        savedProgress.season,
+                                        savedProgress.episode,
+                                        "",
+                                        savedProgress.positionMs
+                                    )
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF3B82F6))
+                            ) {
+                                Text(
+                                    text = "Resume S${savedProgress.season} E${savedProgress.episode}",
+                                    color = Color.White,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
                         }
+                        OutlinedButton(onClick = onBack) {
+                            Text("Back to Browse", color = Color.White)
+                        }
+                    }
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(20.dp))
+
+        if (isLoading) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator(color = Color(0xFF3B82F6))
+            }
+        } else if (seasons.isEmpty()) {
+            // Fallback if metadata has no episode breakdown
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Button(
+                    onClick = { onPlayEpisode(1, 1, "Episode 1", 0L) },
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF3B82F6))
+                ) {
+                    Text("Play Season 1 Episode 1", color = Color.White)
+                }
+            }
+        } else {
+            // Season Selector Tabs
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                items(seasons) { seasonNum ->
+                    val isSelected = seasonNum == selectedSeason
+                    FilterChip(
+                        selected = isSelected,
+                        onClick = { selectedSeason = seasonNum },
+                        label = {
+                            Text(
+                                text = "Season $seasonNum",
+                                color = Color.White,
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
+                            )
+                        },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = Color(0xFF3B82F6),
+                            containerColor = Color(0xFF1C202B)
+                        )
                     )
                 }
+            }
 
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    CircularProgressIndicator(color = Color(0xFF3B82F6))
-                    Spacer(modifier = Modifier.height(16.dp))
-                    Text(
-                        text = resolverStatus,
-                        color = Color.White,
-                        fontSize = 18.sp
-                    )
+            Spacer(modifier = Modifier.height(16.dp))
+
+            // Episode List
+            LazyColumn(
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.fillMaxSize()
+            ) {
+                items(seasonEpisodes) { ep ->
+                    var isFocused by remember { mutableStateOf(false) }
+                    val isSavedEp = savedProgress?.season == ep.season && savedProgress.episode == ep.episode
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (isFocused) Color(0xFF252D3D) else Color(0xFF161B26))
+                            .border(
+                                BorderStroke(
+                                    width = if (isFocused) 2.dp else 0.dp,
+                                    color = if (isFocused) Color(0xFF3B82F6) else Color.Transparent
+                                ),
+                                shape = RoundedCornerShape(10.dp)
+                            )
+                            .onFocusChanged { isFocused = it.isFocused }
+                            .focusable()
+                            .clickable {
+                                onPlayEpisode(
+                                    ep.season,
+                                    ep.episode,
+                                    ep.title,
+                                    if (isSavedEp) savedProgress?.positionMs ?: 0L else 0L
+                                )
+                            }
+                            .padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "E${ep.episode} • ${ep.title.ifEmpty { "Episode ${ep.episode}" }}",
+                                color = Color.White,
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            if (isSavedEp && savedProgress != null && savedProgress.durationMs > 0L) {
+                                val pct = ((savedProgress.positionMs * 100) / savedProgress.durationMs).coerceIn(1, 99)
+                                Text(
+                                    text = "In progress ($pct% watched)",
+                                    color = Color(0xFF60A5FA),
+                                    fontSize = 12.sp
+                                )
+                            }
+                        }
+                        Text(
+                            text = "PLAY",
+                            color = Color(0xFF93C5FD),
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun ContinueWatchingRow(
+    items: List<WatchProgress>,
+    onResume: (WatchProgress) -> Unit
+) {
+    Column {
+        Text(
+            text = "Continue Watching",
+            color = Color.White,
+            fontSize = 18.sp,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.padding(bottom = 10.dp)
+        )
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+            items(items) { item ->
+                var isFocused by remember { mutableStateOf(false) }
+                val progressFraction = if (item.durationMs > 0L) {
+                    (item.positionMs.toFloat() / item.durationMs.toFloat()).coerceIn(0.05f, 0.95f)
+                } else {
+                    0.2f
+                }
+
+                Column(
+                    modifier = Modifier
+                        .width(140.dp)
+                        .onFocusChanged { isFocused = it.isFocused }
+                        .focusable()
+                        .clickable { onResume(item) }
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .height(205.dp)
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .border(
+                                BorderStroke(
+                                    width = if (isFocused) 3.dp else 0.dp,
+                                    color = if (isFocused) Color(0xFF3B82F6) else Color.Transparent
+                                ),
+                                shape = RoundedCornerShape(10.dp)
+                            )
+                            .background(Color(0xFF1C202B))
+                    ) {
+                        if (item.posterUrl.isNotEmpty()) {
+                            AsyncImage(
+                                model = item.posterUrl,
+                                contentDescription = item.title,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+                        Text(
+                            text = if (item.mediaType == "series") "S${item.season} E${item.episode}" else "RESUME",
+                            color = Color.White,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(6.dp)
+                                .background(Color(0xCC1D4ED8), RoundedCornerShape(4.dp))
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                        // Bottom progress bar
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.BottomStart)
+                                .fillMaxWidth()
+                                .height(5.dp)
+                                .background(Color(0x80000000))
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth(progressFraction)
+                                    .fillMaxHeight()
+                                    .background(Color(0xFF3B82F6))
+                            )
+                        }
+                    }
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = "Press Back to cancel",
-                        color = Color.Gray,
-                        fontSize = 14.sp
+                        text = item.title,
+                        color = if (isFocused) Color.White else Color.LightGray,
+                        fontSize = 13.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
@@ -420,23 +857,23 @@ fun MediaRow(
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
-fun HeadlessStreamSniffer(
+fun InteractiveStreamSniffer(
     targetUrl: String,
-    onStreamFound: (ResolvedStream) -> Unit
+    onStreamFound: (streamUrl: String, referer: String) -> Unit
 ) {
     var captured by remember { mutableStateOf(false) }
 
     AndroidView(
-        modifier = Modifier
-            .fillMaxSize()
-            .alpha(0.01f),
+        modifier = Modifier.fillMaxSize(),
         factory = { context ->
             WebView(context).apply {
+                isFocusable = true
+                isFocusableInTouchMode = true
+                requestFocus()
+
                 settings.apply {
                     javaScriptEnabled = true
                     domStorageEnabled = true
-                    loadsImagesAutomatically = false
-                    blockNetworkImage = true
                     mediaPlaybackRequiresUserGesture = false
                     mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
                     userAgentString =
@@ -453,28 +890,30 @@ fun HeadlessStreamSniffer(
                         val url = request?.url?.toString() ?: return null
                         val lower = url.lowercase()
 
-                        // Only block images and known ad domains (keep JS/CSS intact so players load)
-                        val isJunk = lower.endsWith(".png") || lower.endsWith(".jpg") ||
-                            lower.endsWith(".jpeg") || lower.endsWith(".webp") ||
-                            lower.endsWith(".gif") || lower.endsWith(".svg") ||
-                            lower.contains("google-analytics") || lower.contains("doubleclick") ||
-                            lower.contains("googlesyndication") || lower.contains("popads") ||
-                            lower.contains("adsterra")
+                        // Block ad networks & popups while keeping server switchers intact
+                        val isAd = lower.contains("google-analytics") ||
+                            lower.contains("doubleclick") ||
+                            lower.contains("googlesyndication") ||
+                            lower.contains("popads") ||
+                            lower.contains("popcash") ||
+                            lower.contains("adsterra") ||
+                            lower.contains("propellerads") ||
+                            lower.contains("exoclick")
 
-                        if (isJunk) {
+                        if (isAd) {
                             return WebResourceResponse("text/plain", "UTF-8", ByteArrayInputStream(ByteArray(0)))
                         }
 
                         val isStream = (lower.contains(".m3u8") || lower.contains(".mp4")) &&
-                            !lower.endsWith(".js")
+                            !lower.endsWith(".js") &&
+                            !lower.endsWith(".css")
 
                         if (isStream && !captured) {
                             captured = true
                             val referer = request.requestHeaders["Referer"] ?: targetUrl
                             post {
                                 stopLoading()
-                                destroy()
-                                onStreamFound(ResolvedStream(streamUrl = url, referer = referer))
+                                onStreamFound(url, referer)
                             }
                         }
 
@@ -488,9 +927,89 @@ fun HeadlessStreamSniffer(
     )
 }
 
+object WatchHistoryStore {
+    private const val PREF_NAME = "webtv_watch_history"
+    private const val KEY_LIST = "items_json"
+
+    fun save(context: Context, progress: WatchProgress) {
+        if (progress.durationMs > 0L) {
+            val pct = (progress.positionMs * 100) / progress.durationMs
+            // Remove from Continue Watching if > 92% finished
+            if (pct >= 92L) {
+                remove(context, progress.id)
+                return
+            }
+        }
+        if (progress.positionMs < 10_000L) return // Ignore < 10 seconds
+
+        val current = getAll(context).filterNot { it.id == progress.id }.toMutableList()
+        current.add(0, progress)
+        writeAll(context, current.take(20))
+    }
+
+    fun remove(context: Context, id: String) {
+        val updated = getAll(context).filterNot { it.id == id }
+        writeAll(context, updated)
+    }
+
+    fun getForId(context: Context, id: String): WatchProgress? {
+        return getAll(context).firstOrNull { it.id == id }
+    }
+
+    fun getAll(context: Context): List<WatchProgress> {
+        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        val raw = prefs.getString(KEY_LIST, null) ?: return emptyList()
+        return try {
+            val arr = JSONArray(raw)
+            val list = mutableListOf<WatchProgress>()
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                list.add(
+                    WatchProgress(
+                        id = o.getString("id"),
+                        title = o.getString("title"),
+                        posterUrl = o.optString("posterUrl", ""),
+                        mediaType = o.optString("mediaType", "movie"),
+                        season = o.optInt("season", 1),
+                        episode = o.optInt("episode", 1),
+                        positionMs = o.optLong("positionMs", 0L),
+                        durationMs = o.optLong("durationMs", 0L),
+                        updatedAt = o.optLong("updatedAt", 0L)
+                    )
+                )
+            }
+            list.sortedByDescending { it.updatedAt }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun writeAll(context: Context, items: List<WatchProgress>) {
+        val arr = JSONArray()
+        items.forEach { p ->
+            arr.put(
+                JSONObject().apply {
+                    put("id", p.id)
+                    put("title", p.title)
+                    put("posterUrl", p.posterUrl)
+                    put("mediaType", p.mediaType)
+                    put("season", p.season)
+                    put("episode", p.episode)
+                    put("positionMs", p.positionMs)
+                    put("durationMs", p.durationMs)
+                    put("updatedAt", p.updatedAt)
+                }
+            )
+        }
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_LIST, arr.toString())
+            .apply()
+    }
+}
+
 private fun convertImdbToTmdbId(rawId: String, mediaType: String): String? {
     if (!rawId.startsWith("tt")) return rawId
-    // Wikidata property P345 = IMDb ID, P4947 = TMDB movie ID, P4983 = TMDB TV series ID
     val tmdbProp = if (mediaType == "series") "wdt:P4983" else "wdt:P4947"
     val sparql = "SELECT ?tmdb WHERE { ?item wdt:P345 \"$rawId\" . ?item $tmdbProp ?tmdb . } LIMIT 1"
     val queryUrl = "https://query.wikidata.org/sparql?format=json&query=" + URLEncoder.encode(sparql, "UTF-8")
@@ -514,6 +1033,40 @@ private fun convertImdbToTmdbId(rawId: String, mediaType: String): String? {
         }
     } catch (_: Exception) {
         null
+    } finally {
+        connection.disconnect()
+    }
+}
+
+private fun fetchSeriesEpisodes(imdbId: String): List<EpisodeItem> {
+    val endpoint = "https://v3-cinemeta.strem.io/meta/series/$imdbId.json"
+    val connection = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+        connectTimeout = 8000
+        readTimeout = 8000
+        setRequestProperty("User-Agent", "Mozilla/5.0")
+    }
+    return try {
+        val text = connection.inputStream.bufferedReader().use { it.readText() }
+        val videos = JSONObject(text).getJSONObject("meta").optJSONArray("videos") ?: return emptyList()
+        val list = mutableListOf<EpisodeItem>()
+        for (i in 0 until videos.length()) {
+            val v = videos.getJSONObject(i)
+            val season = v.optInt("season", 0)
+            val episode = v.optInt("episode", 0)
+            if (season > 0 && episode > 0) {
+                list.add(
+                    EpisodeItem(
+                        season = season,
+                        episode = episode,
+                        title = v.optString("title", v.optString("name", "Episode $episode")),
+                        thumbnail = v.optString("thumbnail", "")
+                    )
+                )
+            }
+        }
+        list
+    } catch (_: Exception) {
+        emptyList()
     } finally {
         connection.disconnect()
     }

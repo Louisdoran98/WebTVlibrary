@@ -3,14 +3,17 @@ package com.example.webtvlibrary
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
 import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.*
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
@@ -20,17 +23,17 @@ import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
+import kotlinx.coroutines.delay
 
 @OptIn(UnstableApi::class)
 @Composable
 fun VideoPlayerScreen(
     stream: ResolvedStream,
+    onProgressUpdate: (positionMs: Long, durationMs: Long) -> Unit,
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
     var isBuffering by remember { mutableStateOf(true) }
-
-    BackHandler { onBack() }
 
     val exoPlayer = remember(stream) {
         val httpFactory = DefaultHttpDataSource.Factory()
@@ -40,12 +43,11 @@ fun VideoPlayerScreen(
             .setReadTimeoutMs(8000)
             .setAllowCrossProtocolRedirects(true)
 
-        // Start playback after 1.0s of buffer instead of default 2.5s
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
                 15_000, // minBufferMs
                 50_000, // maxBufferMs
-                1_000,  // bufferForPlaybackMs (fast initial start)
+                1_000,  // bufferForPlaybackMs
                 2_000   // bufferForPlaybackAfterRebufferMs
             )
             .build()
@@ -62,12 +64,39 @@ fun VideoPlayerScreen(
                 })
                 setMediaItem(MediaItem.fromUri(stream.streamUrl))
                 prepare()
+                if (stream.startPositionMs > 0L) {
+                    seekTo(stream.startPositionMs)
+                }
                 playWhenReady = true
             }
     }
 
+    // Periodically save playback progress every 5 seconds
+    LaunchedEffect(exoPlayer) {
+        while (true) {
+            delay(5_000)
+            if (exoPlayer.duration > 0L) {
+                onProgressUpdate(exoPlayer.currentPosition, exoPlayer.duration)
+            }
+        }
+    }
+
+    fun handleExit() {
+        if (exoPlayer.duration > 0L) {
+            onProgressUpdate(exoPlayer.currentPosition, exoPlayer.duration)
+        }
+        onBack()
+    }
+
+    BackHandler { handleExit() }
+
     DisposableEffect(Unit) {
-        onDispose { exoPlayer.release() }
+        onDispose {
+            if (exoPlayer.duration > 0L) {
+                onProgressUpdate(exoPlayer.currentPosition, exoPlayer.duration)
+            }
+            exoPlayer.release()
+        }
     }
 
     Box(
@@ -88,7 +117,21 @@ fun VideoPlayerScreen(
         )
 
         if (isBuffering) {
-            CircularProgressIndicator(color = Color(0xFF3B82F6))
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                CircularProgressIndicator(color = Color(0xFF3B82F6))
+                Spacer(modifier = Modifier.height(12.dp))
+                Text(
+                    text = stream.title,
+                    color = Color.White,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = stream.subtitle,
+                    color = Color.LightGray,
+                    fontSize = 14.sp
+                )
+            }
         }
     }
 }
