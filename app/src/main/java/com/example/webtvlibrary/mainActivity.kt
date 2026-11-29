@@ -39,10 +39,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
+import java.net.HttpURLConnection
 import java.net.URL
-
-// Paste your free TMDB v3 API key here
-private const val TMDB_API_KEY = "YOUR_TMDB_API_KEY_HERE"
+import java.net.URLEncoder
 
 data class ResolvedStream(
     val streamUrl: String,
@@ -50,10 +49,10 @@ data class ResolvedStream(
 )
 
 data class MediaItemCard(
-    val id: Int,
+    val id: String,
     val title: String,
-    val posterPath: String,
-    val mediaType: String // "movie" or "tv"
+    val posterUrl: String,
+    val mediaType: String // "movie" or "series"
 )
 
 class MainActivity : ComponentActivity() {
@@ -78,25 +77,40 @@ fun FastWebTvApp() {
     var resolvingItem by remember { mutableStateOf<MediaItemCard?>(null) }
     var searchQuery by remember { mutableStateOf("") }
 
-    var trendingMovies by remember { mutableStateOf<List<MediaItemCard>>(emptyList()) }
     var popularMovies by remember { mutableStateOf<List<MediaItemCard>>(emptyList()) }
+    var featuredMovies by remember { mutableStateOf<List<MediaItemCard>>(emptyList()) }
     var popularTv by remember { mutableStateOf<List<MediaItemCard>>(emptyList()) }
     var searchResults by remember { mutableStateOf<List<MediaItemCard>>(emptyList()) }
     var isCatalogLoading by remember { mutableStateOf(true) }
+    var errorMessage by remember { mutableStateOf<String?>(null) }
 
     val scope = rememberCoroutineScope()
 
-    // Fetch lightweight JSON catalog on launch
     LaunchedEffect(Unit) {
         withContext(Dispatchers.IO) {
-            trendingMovies = fetchTmdbList("https://api.themoviedb.org/3/trending/movie/week?api_key=$TMDB_API_KEY", "movie")
-            popularMovies = fetchTmdbList("https://api.themoviedb.org/3/movie/popular?api_key=$TMDB_API_KEY", "movie")
-            popularTv = fetchTmdbList("https://api.themoviedb.org/3/tv/popular?api_key=$TMDB_API_KEY", "tv")
+            try {
+                popularMovies = fetchCinemetaCatalog(
+                    "https://v3-cinemeta.strem.io/catalog/movie/top.json",
+                    "movie"
+                )
+                featuredMovies = fetchCinemetaCatalog(
+                    "https://v3-cinemeta.strem.io/catalog/movie/imdbRating.json",
+                    "movie"
+                )
+                popularTv = fetchCinemetaCatalog(
+                    "https://v3-cinemeta.strem.io/catalog/series/top.json",
+                    "series"
+                )
+                if (popularMovies.isEmpty() && featuredMovies.isEmpty() && popularTv.isEmpty()) {
+                    errorMessage = "No titles loaded. Check internet connection or DNS."
+                }
+            } catch (e: Exception) {
+                errorMessage = "Catalog error: ${e.message ?: "Unknown network error"}"
+            }
         }
         isCatalogLoading = false
     }
 
-    // Fullscreen ExoPlayer when stream is ready
     val currentStream = activeStream
     if (currentStream != null) {
         VideoPlayerScreen(
@@ -109,7 +123,6 @@ fun FastWebTvApp() {
         return
     }
 
-    // Cancel stream resolving on Back press
     if (resolvingItem != null) {
         BackHandler { resolvingItem = null }
     }
@@ -120,7 +133,6 @@ fun FastWebTvApp() {
                 .fillMaxSize()
                 .padding(horizontal = 32.dp, vertical = 20.dp)
         ) {
-            // Top Header + Search Bar
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -138,12 +150,17 @@ fun FastWebTvApp() {
                     onValueChange = { query ->
                         searchQuery = query
                         scope.launch(Dispatchers.IO) {
-                            if (query.length >= 2) {
-                                val encoded = java.net.URLEncoder.encode(query, "UTF-8")
-                                searchResults = fetchTmdbList(
-                                    "https://api.themoviedb.org/3/search/multi?api_key=$TMDB_API_KEY&query=$encoded",
+                            if (query.trim().length >= 2) {
+                                val encoded = URLEncoder.encode(query.trim(), "UTF-8")
+                                val movies = fetchCinemetaCatalog(
+                                    "https://v3-cinemeta.strem.io/catalog/movie/top/search=$encoded.json",
                                     "movie"
                                 )
+                                val series = fetchCinemetaCatalog(
+                                    "https://v3-cinemeta.strem.io/catalog/series/top/search=$encoded.json",
+                                    "series"
+                                )
+                                searchResults = movies + series
                             } else {
                                 searchResults = emptyList()
                             }
@@ -163,42 +180,59 @@ fun FastWebTvApp() {
 
             Spacer(modifier = Modifier.height(20.dp))
 
-            if (isCatalogLoading) {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(color = Color(0xFF3B82F6))
+            when {
+                isCatalogLoading -> {
+                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        CircularProgressIndicator(color = Color(0xFF3B82F6))
+                    }
                 }
-            } else {
-                LazyColumn(
-                    verticalArrangement = Arrangement.spacedBy(24.dp),
-                    modifier = Modifier.fillMaxSize()
-                ) {
-                    if (searchResults.isNotEmpty()) {
-                        item {
-                            MediaRow(title = "Search Results", items = searchResults) { selected ->
-                                resolvingItem = selected
+                errorMessage != null -> {
+                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Text(
+                            text = errorMessage ?: "Failed to load catalog",
+                            color = Color(0xFFF87171),
+                            fontSize = 18.sp
+                        )
+                    }
+                }
+                else -> {
+                    LazyColumn(
+                        verticalArrangement = Arrangement.spacedBy(24.dp),
+                        modifier = Modifier.fillMaxSize()
+                    ) {
+                        if (searchResults.isNotEmpty()) {
+                            item {
+                                MediaRow(title = "Search Results", items = searchResults) { selected ->
+                                    resolvingItem = selected
+                                }
                             }
                         }
-                    }
-                    item {
-                        MediaRow(title = "Trending Movies", items = trendingMovies) { selected ->
-                            resolvingItem = selected
+                        if (popularMovies.isNotEmpty()) {
+                            item {
+                                MediaRow(title = "Popular Movies", items = popularMovies) { selected ->
+                                    resolvingItem = selected
+                                }
+                            }
                         }
-                    }
-                    item {
-                        MediaRow(title = "Popular Movies", items = popularMovies) { selected ->
-                            resolvingItem = selected
+                        if (featuredMovies.isNotEmpty()) {
+                            item {
+                                MediaRow(title = "Top Rated Movies", items = featuredMovies) { selected ->
+                                    resolvingItem = selected
+                                }
+                            }
                         }
-                    }
-                    item {
-                        MediaRow(title = "Popular TV Shows", items = popularTv) { selected ->
-                            resolvingItem = selected
+                        if (popularTv.isNotEmpty()) {
+                            item {
+                                MediaRow(title = "Popular TV Shows", items = popularTv) { selected ->
+                                    resolvingItem = selected
+                                }
+                            }
                         }
                     }
                 }
             }
         }
 
-        // Headless Background Stream Extractor Overlay
         val target = resolvingItem
         if (target != null) {
             Box(
@@ -222,9 +256,8 @@ fun FastWebTvApp() {
                     )
                 }
 
-                // 0dp Headless WebView that blocks images/CSS/ads for ultra-fast sniffing
                 HeadlessStreamSniffer(
-                    targetUrl = if (target.mediaType == "tv") {
+                    targetUrl = if (target.mediaType == "series") {
                         "https://cinejoy.pk/watch/tv/${target.id}/1/1"
                     } else {
                         "https://cinejoy.pk/watch/movie/${target.id}"
@@ -278,9 +311,9 @@ fun MediaRow(
                             )
                             .background(Color(0xFF1C202B))
                     ) {
-                        if (item.posterPath.isNotEmpty()) {
+                        if (item.posterUrl.isNotEmpty()) {
                             AsyncImage(
-                                model = "https://image.tmdb.org/t/p/w342${item.posterPath}",
+                                model = item.posterUrl,
                                 contentDescription = item.title,
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier.fillMaxSize()
@@ -332,7 +365,6 @@ fun HeadlessStreamSniffer(
                         val url = request?.url?.toString() ?: return null
                         val lower = url.lowercase()
 
-                        // Block heavy assets, fonts, CSS, and ad/tracker domains
                         val isJunk = lower.endsWith(".png") || lower.endsWith(".jpg") ||
                             lower.endsWith(".jpeg") || lower.endsWith(".webp") ||
                             lower.endsWith(".gif") || lower.endsWith(".svg") ||
@@ -345,7 +377,6 @@ fun HeadlessStreamSniffer(
                             return WebResourceResponse("text/plain", "UTF-8", ByteArrayInputStream(ByteArray(0)))
                         }
 
-                        // Capture playable video stream immediately
                         val isStream = (lower.contains(".m3u8") || lower.contains(".mp4")) &&
                             !lower.endsWith(".js")
 
@@ -369,30 +400,35 @@ fun HeadlessStreamSniffer(
     )
 }
 
-private fun fetchTmdbList(endpoint: String, defaultType: String): List<MediaItemCard> {
+private fun fetchCinemetaCatalog(endpoint: String, defaultType: String): List<MediaItemCard> {
+    val connection = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+        connectTimeout = 8000
+        readTimeout = 8000
+        setRequestProperty("User-Agent", "Mozilla/5.0")
+    }
     return try {
-        val response = URL(endpoint).readText()
-        val results = JSONObject(response).getJSONArray("results")
+        val response = connection.inputStream.bufferedReader().use { it.readText() }
+        val metas = JSONObject(response).getJSONArray("metas")
         val list = mutableListOf<MediaItemCard>()
-        for (i in 0 until results.length()) {
-            val obj = results.getJSONObject(i)
-            val mediaType = obj.optString("media_type", defaultType)
-            if (mediaType != "movie" && mediaType != "tv") continue
-            val title = obj.optString("title").ifEmpty { obj.optString("name") }
-            val poster = obj.optString("poster_path", "")
-            if (title.isNotEmpty() && poster != "null") {
+        for (i in 0 until minOf(metas.length(), 25)) {
+            val obj = metas.getJSONObject(i)
+            val id = obj.optString("id", "")
+            val title = obj.optString("name", "")
+            val poster = obj.optString("poster", "")
+            val type = obj.optString("type", defaultType)
+            if (id.isNotEmpty() && title.isNotEmpty()) {
                 list.add(
                     MediaItemCard(
-                        id = obj.getInt("id"),
+                        id = id,
                         title = title,
-                        posterPath = poster,
-                        mediaType = mediaType
+                        posterUrl = poster,
+                        mediaType = type
                     )
                 )
             }
         }
         list
-    } catch (_: Exception) {
-        emptyList()
+    } finally {
+        connection.disconnect()
     }
 }
