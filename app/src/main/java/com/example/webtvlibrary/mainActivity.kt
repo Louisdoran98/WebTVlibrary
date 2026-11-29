@@ -52,6 +52,7 @@ import java.net.URLEncoder
 data class ResolvedStream(
     val streamUrl: String,
     val referer: String,
+    val origin: String = "",
     val progressKey: String,
     val title: String,
     val subtitle: String,
@@ -220,7 +221,7 @@ fun FastWebTvApp() {
         return
     }
 
-    // 2. Interactive Server & Stream Extractor Screen (visible so user can switch servers / click Play)
+    // 2. Interactive Server & Stream Extractor Screen
     val activeTarget = streamTarget
     if (activeTarget != null) {
         BackHandler {
@@ -285,7 +286,7 @@ fun FastWebTvApp() {
             } else {
                 InteractiveStreamSniffer(
                     targetUrl = urlToLoad,
-                    onStreamFound = { streamUrl, referer ->
+                    onStreamFound = { streamUrl, referer, origin ->
                         val pKey = if (activeTarget.item.mediaType == "series") {
                             "${activeTarget.item.id}_s${activeTarget.season}_e${activeTarget.episode}"
                         } else {
@@ -299,6 +300,7 @@ fun FastWebTvApp() {
                         activeStream = ResolvedStream(
                             streamUrl = streamUrl,
                             referer = referer,
+                            origin = origin,
                             progressKey = pKey,
                             title = activeTarget.item.title,
                             subtitle = sub,
@@ -530,7 +532,6 @@ fun SeriesDetailScreen(
             .background(Color(0xFF0D0F14))
             .padding(horizontal = 32.dp, vertical = 20.dp)
     ) {
-        // Header with Poster, Title, Resume button, Back button
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -592,7 +593,6 @@ fun SeriesDetailScreen(
                 CircularProgressIndicator(color = Color(0xFF3B82F6))
             }
         } else if (seasons.isEmpty()) {
-            // Fallback if metadata has no episode breakdown
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Button(
                     onClick = { onPlayEpisode(1, 1, "Episode 1", 0L) },
@@ -602,7 +602,6 @@ fun SeriesDetailScreen(
                 }
             }
         } else {
-            // Season Selector Tabs
             LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 items(seasons) { seasonNum ->
                     val isSelected = seasonNum == selectedSeason
@@ -626,7 +625,6 @@ fun SeriesDetailScreen(
 
             Spacer(modifier = Modifier.height(16.dp))
 
-            // Episode List
             LazyColumn(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier.fillMaxSize()
@@ -752,7 +750,6 @@ fun ContinueWatchingRow(
                                 .background(Color(0xCC1D4ED8), RoundedCornerShape(4.dp))
                                 .padding(horizontal = 6.dp, vertical = 2.dp)
                         )
-                        // Bottom progress bar
                         Box(
                             modifier = Modifier
                                 .align(Alignment.BottomStart)
@@ -859,72 +856,147 @@ fun MediaRow(
 @Composable
 fun InteractiveStreamSniffer(
     targetUrl: String,
-    onStreamFound: (streamUrl: String, referer: String) -> Unit
+    onStreamFound: (streamUrl: String, referer: String, origin: String) -> Unit
 ) {
     var captured by remember { mutableStateOf(false) }
+    var lastUrlSeen by remember { mutableStateOf("Loading page...") }
+    var webViewInstance by remember { mutableStateOf<WebView?>(null) }
 
-    AndroidView(
-        modifier = Modifier.fillMaxSize(),
-        factory = { context ->
-            WebView(context).apply {
-                isFocusable = true
-                isFocusableInTouchMode = true
-                requestFocus()
-
-                settings.apply {
-                    javaScriptEnabled = true
-                    domStorageEnabled = true
-                    mediaPlaybackRequiresUserGesture = false
-                    mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-                    userAgentString =
-                        "Mozilla/5.0 (Linux; Android 14; Android TV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-                }
-
-                webChromeClient = WebChromeClient()
-
-                webViewClient = object : WebViewClient() {
-                    override fun shouldInterceptRequest(
-                        view: WebView?,
-                        request: WebResourceRequest?
-                    ): WebResourceResponse? {
-                        val url = request?.url?.toString() ?: return null
-                        val lower = url.lowercase()
-
-                        // Block ad networks & popups while keeping server switchers intact
-                        val isAd = lower.contains("google-analytics") ||
-                            lower.contains("doubleclick") ||
-                            lower.contains("googlesyndication") ||
-                            lower.contains("popads") ||
-                            lower.contains("popcash") ||
-                            lower.contains("adsterra") ||
-                            lower.contains("propellerads") ||
-                            lower.contains("exoclick")
-
-                        if (isAd) {
-                            return WebResourceResponse("text/plain", "UTF-8", ByteArrayInputStream(ByteArray(0)))
-                        }
-
-                        val isStream = (lower.contains(".m3u8") || lower.contains(".mp4")) &&
-                            !lower.endsWith(".js") &&
-                            !lower.endsWith(".css")
-
-                        if (isStream && !captured) {
-                            captured = true
-                            val referer = request.requestHeaders["Referer"] ?: targetUrl
-                            post {
-                                stopLoading()
-                                onStreamFound(url, referer)
-                            }
-                        }
-
-                        return super.shouldInterceptRequest(view, request)
+    Column(modifier = Modifier.fillMaxSize()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(Color(0xFF1F2937))
+                .padding(horizontal = 24.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = "Network: $lastUrlSeen",
+                color = Color(0xFF9CA3AF),
+                fontSize = 11.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            Spacer(modifier = Modifier.width(12.dp))
+            Text(
+                text = "Reload",
+                color = Color(0xFF60A5FA),
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier
+                    .focusable()
+                    .clickable {
+                        captured = false
+                        lastUrlSeen = "Reloading..."
+                        webViewInstance?.reload()
                     }
-                }
-
-                loadUrl(targetUrl)
-            }
+                    .padding(4.dp)
+            )
         }
-    )
+
+        AndroidView(
+            modifier = Modifier.fillMaxSize(),
+            factory = { context ->
+                WebView(context).apply {
+                    webViewInstance = this
+                    isFocusable = true
+                    isFocusableInTouchMode = true
+                    requestFocus()
+
+                    settings.apply {
+                        javaScriptEnabled = true
+                        domStorageEnabled = true
+                        databaseEnabled = true
+                        mediaPlaybackRequiresUserGesture = false
+                        mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                        userAgentString =
+                            "Mozilla/5.0 (Linux; Android 14; Android TV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+                    }
+
+                    webChromeClient = WebChromeClient()
+
+                    webViewClient = object : WebViewClient() {
+                        override fun shouldOverrideUrlLoading(
+                            view: WebView?,
+                            request: WebResourceRequest?
+                        ): Boolean {
+                            val nextUrl = request?.url?.toString() ?: return false
+                            val isAllowed = nextUrl.contains("cinejoy.pk") ||
+                                nextUrl.contains("vidsrc") ||
+                                nextUrl.contains("embed") ||
+                                nextUrl.contains("player")
+                            return !isAllowed
+                        }
+
+                        override fun shouldInterceptRequest(
+                            view: WebView?,
+                            request: WebResourceRequest?
+                        ): WebResourceResponse? {
+                            val url = request?.url?.toString() ?: return null
+                            val lower = url.lowercase()
+
+                            val isAd = lower.contains("google-analytics") ||
+                                lower.contains("doubleclick") ||
+                                lower.contains("googlesyndication") ||
+                                lower.contains("popads") ||
+                                lower.contains("popcash") ||
+                                lower.contains("adsterra") ||
+                                lower.contains("propellerads") ||
+                                lower.contains("exoclick") ||
+                                lower.contains("yandex")
+
+                            if (isAd) {
+                                return WebResourceResponse("text/plain", "UTF-8", ByteArrayInputStream(ByteArray(0)))
+                            }
+
+                            if (!lower.endsWith(".js") && !lower.endsWith(".css") &&
+                                !lower.endsWith(".png") && !lower.endsWith(".jpg") &&
+                                !lower.endsWith(".woff2")
+                            ) {
+                                post { lastUrlSeen = url }
+                            }
+
+                            val isStaticAsset = lower.endsWith(".js") ||
+                                lower.endsWith(".css") ||
+                                lower.endsWith(".png") ||
+                                lower.endsWith(".jpg") ||
+                                lower.endsWith(".webp") ||
+                                lower.endsWith(".svg") ||
+                                lower.endsWith(".vtt") ||
+                                lower.endsWith(".srt") ||
+                                lower.endsWith(".ts")
+
+                            val isStream = !isStaticAsset && (
+                                lower.contains(".m3u8") ||
+                                lower.contains(".mp4") ||
+                                lower.contains("m3u8") ||
+                                lower.contains("/master.txt") ||
+                                lower.contains("/playlist/") ||
+                                lower.contains("/manifest/")
+                            )
+
+                            if (isStream && !captured) {
+                                captured = true
+                                val headers = request.requestHeaders ?: emptyMap()
+                                val referer = headers["Referer"] ?: headers["referer"] ?: targetUrl
+                                val origin = headers["Origin"] ?: headers["origin"] ?: ""
+                                post {
+                                    stopLoading()
+                                    onStreamFound(url, referer, origin)
+                                }
+                            }
+
+                            return null
+                        }
+                    }
+
+                    loadUrl(targetUrl)
+                }
+            }
+        )
+    }
 }
 
 object WatchHistoryStore {
@@ -934,13 +1006,12 @@ object WatchHistoryStore {
     fun save(context: Context, progress: WatchProgress) {
         if (progress.durationMs > 0L) {
             val pct = (progress.positionMs * 100) / progress.durationMs
-            // Remove from Continue Watching if > 92% finished
             if (pct >= 92L) {
                 remove(context, progress.id)
                 return
             }
         }
-        if (progress.positionMs < 10_000L) return // Ignore < 10 seconds
+        if (progress.positionMs < 10_000L) return
 
         val current = getAll(context).filterNot { it.id == progress.id }.toMutableList()
         current.add(0, progress)

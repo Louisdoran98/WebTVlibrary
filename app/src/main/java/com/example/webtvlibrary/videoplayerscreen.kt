@@ -36,11 +36,16 @@ fun VideoPlayerScreen(
     var isBuffering by remember { mutableStateOf(true) }
 
     val exoPlayer = remember(stream) {
+        val headers = mutableMapOf("Referer" to stream.referer)
+        if (stream.origin.isNotEmpty()) {
+            headers["Origin"] = stream.origin
+        }
+
         val httpFactory = DefaultHttpDataSource.Factory()
-            .setUserAgent("Mozilla/5.0 (Linux; Android 14; Android TV)")
-            .setDefaultRequestProperties(mapOf("Referer" to stream.referer))
-            .setConnectTimeoutMs(8000)
-            .setReadTimeoutMs(8000)
+            .setUserAgent("Mozilla/5.0 (Linux; Android 14; Android TV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+            .setDefaultRequestProperties(headers)
+            .setConnectTimeoutMs(10_000)
+            .setReadTimeoutMs(10_000)
             .setAllowCrossProtocolRedirects(true)
 
         val loadControl = DefaultLoadControl.Builder()
@@ -71,7 +76,6 @@ fun VideoPlayerScreen(
             }
     }
 
-    // Periodically save playback progress every 5 seconds
     LaunchedEffect(exoPlayer) {
         while (true) {
             delay(5_000)
