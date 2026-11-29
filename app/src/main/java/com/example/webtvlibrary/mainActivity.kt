@@ -26,6 +26,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
@@ -119,6 +120,7 @@ fun FastWebTvApp() {
     var streamTarget by remember { mutableStateOf<StreamTarget?>(null) }
     var resolvedWatchUrl by remember { mutableStateOf<String?>(null) }
     var lookupStatus by remember { mutableStateOf("") }
+    var revealWebPlayer by remember { mutableStateOf(false) }
 
     var searchQuery by remember { mutableStateOf("") }
     var popularMovies by remember { mutableStateOf<List<MediaItemCard>>(emptyList()) }
@@ -169,7 +171,8 @@ fun FastWebTvApp() {
     LaunchedEffect(streamTarget) {
         val target = streamTarget ?: return@LaunchedEffect
         resolvedWatchUrl = null
-        lookupStatus = "Looking up ${target.item.title}..."
+        revealWebPlayer = false
+        lookupStatus = "Finding stream for ${target.item.title}..."
 
         val tmdbId = withContext(Dispatchers.IO) {
             convertImdbToTmdbId(target.item.id, target.item.mediaType)
@@ -182,6 +185,7 @@ fun FastWebTvApp() {
             return@LaunchedEffect
         }
 
+        lookupStatus = "Loading video stream..."
         resolvedWatchUrl = if (target.item.mediaType == "series") {
             "https://cinejoy.pk/watch/tv/$tmdbId/${target.season}/${target.episode}"
         } else {
@@ -215,99 +219,147 @@ fun FastWebTvApp() {
                 activeStream = null
                 streamTarget = null
                 resolvedWatchUrl = null
+                revealWebPlayer = false
                 refreshContinueWatching()
             }
         )
         return
     }
 
-    // 2. Interactive Server & Stream Extractor Screen
+    // 2. Masked Stream Extractor Screen (Dark loading overlay hides white flash & website UI)
     val activeTarget = streamTarget
     if (activeTarget != null) {
         BackHandler {
-            streamTarget = null
-            resolvedWatchUrl = null
+            if (revealWebPlayer) {
+                revealWebPlayer = false
+            } else {
+                streamTarget = null
+                resolvedWatchUrl = null
+            }
         }
 
-        Column(
+        Box(
             modifier = Modifier
                 .fillMaxSize()
                 .background(Color(0xFF0D0F14))
         ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(Color(0xFF161B26))
-                    .padding(horizontal = 24.dp, vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    val label = if (activeTarget.item.mediaType == "series") {
-                        "${activeTarget.item.title} — S${activeTarget.season} E${activeTarget.episode}"
-                    } else {
-                        activeTarget.item.title
-                    }
-                    Text(
-                        text = label,
-                        color = Color.White,
-                        fontSize = 18.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = if (resolvedWatchUrl == null) {
-                            lookupStatus
-                        } else {
-                            "Select a server or press Play below — native player launches automatically once stream starts"
-                        },
-                        color = Color(0xFF93C5FD),
-                        fontSize = 13.sp
-                    )
-                }
+            val urlToLoad = resolvedWatchUrl
 
-                Button(
-                    onClick = {
-                        streamTarget = null
-                        resolvedWatchUrl = null
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF374151))
+            // Underlying WebView kept invisible (alpha 0.01f) unless user taps "Switch Server"
+            if (urlToLoad != null) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .alpha(if (revealWebPlayer) 1f else 0.01f)
                 ) {
-                    Text("Cancel", color = Color.White)
+                    InteractiveStreamSniffer(
+                        targetUrl = urlToLoad,
+                        showDebugBar = revealWebPlayer,
+                        onStreamFound = { streamUrl, referer, origin ->
+                            val pKey = if (activeTarget.item.mediaType == "series") {
+                                "${activeTarget.item.id}_s${activeTarget.season}_e${activeTarget.episode}"
+                            } else {
+                                activeTarget.item.id
+                            }
+                            val sub = if (activeTarget.item.mediaType == "series") {
+                                "Season ${activeTarget.season} • Episode ${activeTarget.episode}"
+                            } else {
+                                "Movie"
+                            }
+                            activeStream = ResolvedStream(
+                                streamUrl = streamUrl,
+                                referer = referer,
+                                origin = origin,
+                                progressKey = pKey,
+                                title = activeTarget.item.title,
+                                subtitle = sub,
+                                startPositionMs = activeTarget.resumePositionMs
+                            )
+                        }
+                    )
                 }
             }
 
-            val urlToLoad = resolvedWatchUrl
-            if (urlToLoad == null) {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(color = Color(0xFF3B82F6))
+            // Full-screen dark loading mask that completely hides website UI and white flashes
+            if (!revealWebPlayer) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color(0xFF0D0F14)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        modifier = Modifier.padding(32.dp)
+                    ) {
+                        if (activeTarget.item.posterUrl.isNotEmpty()) {
+                            AsyncImage(
+                                model = activeTarget.item.posterUrl,
+                                contentDescription = activeTarget.item.title,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .width(130.dp)
+                                    .height(190.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                            )
+                            Spacer(modifier = Modifier.height(20.dp))
+                        }
+
+                        CircularProgressIndicator(color = Color(0xFF3B82F6))
+                        Spacer(modifier = Modifier.height(16.dp))
+
+                        val heading = if (activeTarget.item.mediaType == "series") {
+                            "${activeTarget.item.title} • S${activeTarget.season} E${activeTarget.episode}"
+                        } else {
+                            activeTarget.item.title
+                        }
+                        Text(
+                            text = heading,
+                            color = Color.White,
+                            fontSize = 20.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = lookupStatus,
+                            color = Color(0xFF93C5FD),
+                            fontSize = 14.sp
+                        )
+
+                        Spacer(modifier = Modifier.height(24.dp))
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                            if (urlToLoad != null) {
+                                OutlinedButton(
+                                    onClick = { revealWebPlayer = true },
+                                    border = BorderStroke(1.dp, Color(0xFF374151))
+                                ) {
+                                    Text("Switch Server", color = Color.LightGray)
+                                }
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    streamTarget = null
+                                    resolvedWatchUrl = null
+                                },
+                                border = BorderStroke(1.dp, Color(0xFF374151))
+                            ) {
+                                Text("Cancel", color = Color.LightGray)
+                            }
+                        }
+                    }
                 }
             } else {
-                InteractiveStreamSniffer(
-                    targetUrl = urlToLoad,
-                    onStreamFound = { streamUrl, referer, origin ->
-                        val pKey = if (activeTarget.item.mediaType == "series") {
-                            "${activeTarget.item.id}_s${activeTarget.season}_e${activeTarget.episode}"
-                        } else {
-                            activeTarget.item.id
-                        }
-                        val sub = if (activeTarget.item.mediaType == "series") {
-                            "Season ${activeTarget.season} • Episode ${activeTarget.episode}"
-                        } else {
-                            "Movie"
-                        }
-                        activeStream = ResolvedStream(
-                            streamUrl = streamUrl,
-                            referer = referer,
-                            origin = origin,
-                            progressKey = pKey,
-                            title = activeTarget.item.title,
-                            subtitle = sub,
-                            startPositionMs = activeTarget.resumePositionMs
-                        )
-                    }
-                )
+                // Floating Hide button when user manually reveals the server switcher
+                Button(
+                    onClick = { revealWebPlayer = false },
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xCC1F2937)),
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(16.dp)
+                ) {
+                    Text("Hide Server View", color = Color.White)
+                }
             }
         }
         return
@@ -856,6 +908,7 @@ fun MediaRow(
 @Composable
 fun InteractiveStreamSniffer(
     targetUrl: String,
+    showDebugBar: Boolean = false,
     onStreamFound: (streamUrl: String, referer: String, origin: String) -> Unit
 ) {
     var captured by remember { mutableStateOf(false) }
@@ -863,37 +916,39 @@ fun InteractiveStreamSniffer(
     var webViewInstance by remember { mutableStateOf<WebView?>(null) }
 
     Column(modifier = Modifier.fillMaxSize()) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(Color(0xFF1F2937))
-                .padding(horizontal = 24.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Text(
-                text = "Network: $lastUrlSeen",
-                color = Color(0xFF9CA3AF),
-                fontSize = 11.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f)
-            )
-            Spacer(modifier = Modifier.width(12.dp))
-            Text(
-                text = "Reload",
-                color = Color(0xFF60A5FA),
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Bold,
+        if (showDebugBar) {
+            Row(
                 modifier = Modifier
-                    .focusable()
-                    .clickable {
-                        captured = false
-                        lastUrlSeen = "Reloading..."
-                        webViewInstance?.reload()
-                    }
-                    .padding(4.dp)
-            )
+                    .fillMaxWidth()
+                    .background(Color(0xFF1F2937))
+                    .padding(horizontal = 24.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "Network: $lastUrlSeen",
+                    color = Color(0xFF9CA3AF),
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Spacer(modifier = Modifier.width(12.dp))
+                Text(
+                    text = "Reload",
+                    color = Color(0xFF60A5FA),
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier
+                        .focusable()
+                        .clickable {
+                            captured = false
+                            lastUrlSeen = "Reloading..."
+                            webViewInstance?.reload()
+                        }
+                        .padding(4.dp)
+                )
+            }
         }
 
         AndroidView(
@@ -901,6 +956,7 @@ fun InteractiveStreamSniffer(
             factory = { context ->
                 WebView(context).apply {
                     webViewInstance = this
+                    setBackgroundColor(android.graphics.Color.TRANSPARENT)
                     isFocusable = true
                     isFocusableInTouchMode = true
                     requestFocus()
