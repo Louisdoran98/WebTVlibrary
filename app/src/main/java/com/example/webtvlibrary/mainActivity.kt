@@ -117,6 +117,7 @@ fun FastWebTvApp() {
 
     var activeStream by remember { mutableStateOf<ResolvedStream?>(null) }
     var selectedSeries by remember { mutableStateOf<MediaItemCard?>(null) }
+    var activeSeriesEpisodes by remember { mutableStateOf<List<EpisodeItem>>(emptyList()) }
     var streamTarget by remember { mutableStateOf<StreamTarget?>(null) }
     var candidateWatchUrls by remember { mutableStateOf<List<String>>(emptyList()) }
     var activeUrlIndex by remember { mutableIntStateOf(0) }
@@ -176,6 +177,13 @@ fun FastWebTvApp() {
         revealWebPlayer = false
         lookupStatus = "Finding stream ID for ${target.item.title}..."
 
+        // Ensure episode list is loaded for series (needed if resumed directly from Continue Watching)
+        if (target.item.mediaType == "series" && activeSeriesEpisodes.isEmpty()) {
+            activeSeriesEpisodes = withContext(Dispatchers.IO) {
+                fetchSeriesEpisodes(target.item.id)
+            }
+        }
+
         val tmdbId = withContext(Dispatchers.IO) {
             resolveTmdbIdFast(target.item.id, target.item.mediaType)
         }
@@ -199,7 +207,6 @@ fun FastWebTvApp() {
         candidateWatchUrls = urls
         lookupStatus = "Connecting to stream server..."
 
-        // If TV primary route doesn't fire within 13 seconds, switch to query-param route automatically
         if (urls.size > 1) {
             delay(13_000)
             if (streamTarget == target && activeStream == null && activeUrlIndex == 0) {
@@ -212,19 +219,43 @@ fun FastWebTvApp() {
     // 1. Native ExoPlayer Screen
     val currentStream = activeStream
     if (currentStream != null) {
+        val target = streamTarget
+        val nextEpInfo = remember(target, activeSeriesEpisodes) {
+            if (target == null || target.item.mediaType != "series") {
+                null
+            } else {
+                findNextEpisode(activeSeriesEpisodes, target.season, target.episode)
+            }
+        }
+
         VideoPlayerScreen(
             stream = currentStream,
+            nextEpisodeLabel = nextEpInfo?.let { (s, e) -> "Next: S$s E$e  ▸" },
+            onNextEpisode = nextEpInfo?.let { (nextSeason, nextEpisode) ->
+                {
+                    val currentTarget = streamTarget
+                    if (currentTarget != null) {
+                        activeStream = null
+                        streamTarget = StreamTarget(
+                            item = currentTarget.item,
+                            season = nextSeason,
+                            episode = nextEpisode,
+                            resumePositionMs = 0L
+                        )
+                    }
+                }
+            },
             onProgressUpdate = { posMs, durMs ->
-                val target = streamTarget ?: return@VideoPlayerScreen
+                val t = streamTarget ?: return@VideoPlayerScreen
                 WatchHistoryStore.save(
                     context = context,
                     progress = WatchProgress(
-                        id = target.item.id,
-                        title = target.item.title,
-                        posterUrl = target.item.posterUrl,
-                        mediaType = target.item.mediaType,
-                        season = target.season,
-                        episode = target.episode,
+                        id = t.item.id,
+                        title = t.item.title,
+                        posterUrl = t.item.posterUrl,
+                        mediaType = t.item.mediaType,
+                        season = t.season,
+                        episode = t.episode,
                         positionMs = posMs,
                         durationMs = durMs,
                         updatedAt = System.currentTimeMillis()
@@ -388,6 +419,7 @@ fun FastWebTvApp() {
         SeriesDetailScreen(
             series = series,
             savedProgress = WatchHistoryStore.getForId(context, series.id),
+            onEpisodesLoaded = { loaded -> activeSeriesEpisodes = loaded },
             onBack = { selectedSeries = null },
             onPlayEpisode = { season, episode, epTitle, resumeMs ->
                 streamTarget = StreamTarget(
@@ -495,6 +527,7 @@ fun FastWebTvApp() {
                             ContinueWatchingRow(
                                 items = continueWatching,
                                 onResume = { prog ->
+                                    activeSeriesEpisodes = emptyList()
                                     val card = MediaItemCard(
                                         id = prog.id,
                                         title = prog.title,
@@ -525,6 +558,7 @@ fun FastWebTvApp() {
                     if (searchTv.isNotEmpty()) {
                         item {
                             MediaRow(title = "TV Show Search Results", items = searchTv) { selected ->
+                                activeSeriesEpisodes = emptyList()
                                 selectedSeries = selected
                             }
                         }
@@ -554,6 +588,7 @@ fun FastWebTvApp() {
                     if (popularTv.isNotEmpty()) {
                         item {
                             MediaRow(title = "Popular TV Shows", items = popularTv) { selected ->
+                                activeSeriesEpisodes = emptyList()
                                 selectedSeries = selected
                             }
                         }
@@ -564,10 +599,36 @@ fun FastWebTvApp() {
     }
 }
 
+private fun findNextEpisode(
+    episodes: List<EpisodeItem>,
+    currentSeason: Int,
+    currentEpisode: Int
+): Pair<Int, Int> {
+    if (episodes.isEmpty()) {
+        return currentSeason to (currentEpisode + 1)
+    }
+    val nextInSeason = episodes
+        .filter { it.season == currentSeason && it.episode > currentEpisode }
+        .minByOrNull { it.episode }
+    if (nextInSeason != null) {
+        return nextInSeason.season to nextInSeason.episode
+    }
+    val nextSeasonFirst = episodes
+        .filter { it.season > currentSeason }
+        .sortedWith(compareBy({ it.season }, { it.episode }))
+        .firstOrNull()
+    return if (nextSeasonFirst != null) {
+        nextSeasonFirst.season to nextSeasonFirst.episode
+    } else {
+        currentSeason to (currentEpisode + 1)
+    }
+}
+
 @Composable
 fun SeriesDetailScreen(
     series: MediaItemCard,
     savedProgress: WatchProgress?,
+    onEpisodesLoaded: (List<EpisodeItem>) -> Unit,
     onBack: () -> Unit,
     onPlayEpisode: (season: Int, episode: Int, title: String, resumeMs: Long) -> Unit
 ) {
@@ -580,6 +641,7 @@ fun SeriesDetailScreen(
             fetchSeriesEpisodes(series.id)
         }
         episodes = fetched
+        onEpisodesLoaded(fetched)
         val availableSeasons = fetched.map { it.season }.distinct().sorted()
         if (availableSeasons.isNotEmpty() && selectedSeason !in availableSeasons) {
             selectedSeason = availableSeasons.first()
@@ -932,7 +994,6 @@ fun InteractiveStreamSniffer(
     var lastUrlSeen by remember { mutableStateOf("Loading page...") }
     var webViewInstance by remember { mutableStateOf<WebView?>(null) }
 
-    // Background auto-clicker & server cycler if initial server doesn't start playing
     LaunchedEffect(targetUrl) {
         var serverIndex = 1
         while (!captured) {
@@ -940,7 +1001,6 @@ fun InteractiveStreamSniffer(
             if (captured) break
             val wv = webViewInstance ?: continue
 
-            // Step 1: Click any play overlay button inside the page
             val clickPlayJs = """
                 (function() {
                     var btns = document.querySelectorAll('button, [role="button"], .play-btn, .vjs-big-play-button');
@@ -957,7 +1017,6 @@ fun InteractiveStreamSniffer(
             delay(3_000)
             if (captured) break
 
-            // Step 2: Cycle to the next server tab on the page
             onStatusUpdate("Trying server ${serverIndex + 1}...")
             val switchServerJs = """
                 (function() {
@@ -1201,7 +1260,6 @@ object WatchHistoryStore {
 private fun resolveTmdbIdFast(rawId: String, mediaType: String): String? {
     if (!rawId.startsWith("tt")) return rawId
 
-    // 1. Primary: Instant Cinemeta meta lookup (returns moviedb_id in ~200ms)
     val cinemetaType = if (mediaType == "series") "series" else "movie"
     val cinemetaUrl = "https://v3-cinemeta.strem.io/meta/$cinemetaType/$rawId.json"
     val conn = (URL(cinemetaUrl).openConnection() as HttpURLConnection).apply {
@@ -1222,7 +1280,6 @@ private fun resolveTmdbIdFast(rawId: String, mediaType: String): String? {
         conn.disconnect()
     }
 
-    // 2. Fallback: Wikidata SPARQL lookup
     val tmdbProp = if (mediaType == "series") "wdt:P4983" else "wdt:P4947"
     val sparql = "SELECT ?tmdb WHERE { ?item wdt:P345 \"$rawId\" . ?item $tmdbProp ?tmdb . } LIMIT 1"
     val queryUrl = "https://query.wikidata.org/sparql?format=json&query=" + URLEncoder.encode(sparql, "UTF-8")

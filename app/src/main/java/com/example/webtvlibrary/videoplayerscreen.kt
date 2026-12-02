@@ -1,10 +1,19 @@
 package com.example.webtvlibrary
 
+import android.app.Activity
+import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -15,6 +24,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
@@ -29,11 +41,31 @@ import kotlinx.coroutines.delay
 @Composable
 fun VideoPlayerScreen(
     stream: ResolvedStream,
+    nextEpisodeLabel: String? = null,
+    onNextEpisode: (() -> Unit)? = null,
     onProgressUpdate: (positionMs: Long, durationMs: Long) -> Unit,
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
     var isBuffering by remember { mutableStateOf(true) }
+    var controlsVisible by remember { mutableStateOf(true) }
+
+    // Keep screen awake & enable immersive fullscreen on mobile while playing
+    DisposableEffect(context) {
+        val activity = context as? Activity
+        val window = activity?.window
+        window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        val insetsController = window?.let { WindowCompat.getInsetsController(it, it.decorView) }
+        insetsController?.apply {
+            systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            hide(WindowInsetsCompat.Type.systemBars())
+        }
+
+        onDispose {
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            insetsController?.show(WindowInsetsCompat.Type.systemBars())
+        }
+    }
 
     val exoPlayer = remember(stream) {
         val headers = mutableMapOf("Referer" to stream.referer)
@@ -114,11 +146,50 @@ fun VideoPlayerScreen(
                 PlayerView(ctx).apply {
                     player = exoPlayer
                     useController = true
+                    keepScreenOn = true
+                    setControllerVisibilityListener(
+                        PlayerView.ControllerVisibilityListener { visibility ->
+                            controlsVisible = visibility == android.view.View.VISIBLE
+                        }
+                    )
                     requestFocus()
                 }
             },
             modifier = Modifier.fillMaxSize()
         )
+
+        // Top-right "Next Episode" button when watching a TV series
+        if (onNextEpisode != null && nextEpisodeLabel != null) {
+            AnimatedVisibility(
+                visible = controlsVisible || isBuffering,
+                enter = fadeIn(),
+                exit = fadeOut(),
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(24.dp)
+            ) {
+                OutlinedButton(
+                    onClick = {
+                        if (exoPlayer.duration > 0L) {
+                            onProgressUpdate(exoPlayer.currentPosition, exoPlayer.duration)
+                        }
+                        onNextEpisode()
+                    },
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(1.dp, Color(0xFF3B82F6)),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = Color(0xCC111827),
+                        contentColor = Color.White
+                    )
+                ) {
+                    Text(
+                        text = nextEpisodeLabel,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+        }
 
         if (isBuffering) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
