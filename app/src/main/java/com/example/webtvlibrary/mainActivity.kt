@@ -50,6 +50,12 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 
+enum class AppSection {
+    LAUNCHER,
+    TV_FILM,
+    SPORTS
+}
+
 data class ResolvedStream(
     val streamUrl: String,
     val referer: String,
@@ -103,7 +109,7 @@ class MainActivity : ComponentActivity() {
                     modifier = Modifier.fillMaxSize(),
                     color = Color(0xFF0D0F14)
                 ) {
-                    FastWebTvApp()
+                    WebTvRootApp()
                 }
             }
         }
@@ -111,7 +117,364 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-fun FastWebTvApp() {
+fun WebTvRootApp() {
+    var currentSection by remember { mutableStateOf(AppSection.LAUNCHER) }
+
+    when (currentSection) {
+        AppSection.LAUNCHER -> {
+            CategoryLauncherScreen(
+                onSelectTvFilm = { currentSection = AppSection.TV_FILM },
+                onSelectSports = { currentSection = AppSection.SPORTS }
+            )
+        }
+        AppSection.TV_FILM -> {
+            FastWebTvApp(
+                onSwitchSection = { currentSection = AppSection.LAUNCHER }
+            )
+        }
+        AppSection.SPORTS -> {
+            SportsPortalScreen(
+                onBackToLauncher = { currentSection = AppSection.LAUNCHER }
+            )
+        }
+    }
+}
+
+@Composable
+fun CategoryLauncherScreen(
+    onSelectTvFilm: () -> Unit,
+    onSelectSports: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xFF0D0F14))
+            .padding(32.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
+    ) {
+        Text(
+            text = "WebTV Library",
+            color = Color.White,
+            fontSize = 32.sp,
+            fontWeight = FontWeight.Bold
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+        Text(
+            text = "Choose a category to start watching",
+            color = Color.Gray,
+            fontSize = 16.sp
+        )
+
+        Spacer(modifier = Modifier.height(36.dp))
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .widthIn(max = 760.dp),
+            horizontalArrangement = Arrangement.spacedBy(24.dp, Alignment.CenterHorizontally)
+        ) {
+            CategoryChoiceCard(
+                title = "TV / Film",
+                subtitle = "Movies, TV Series & Continue Watching",
+                accentColor = Color(0xFF3B82F6),
+                badge = "ON DEMAND",
+                modifier = Modifier.weight(1f),
+                onClick = onSelectTvFilm
+            )
+
+            CategoryChoiceCard(
+                title = "Sports",
+                subtitle = "Live Matches & Sports Streams",
+                accentColor = Color(0xFF10B981),
+                badge = "LIVE",
+                modifier = Modifier.weight(1f),
+                onClick = onSelectSports
+            )
+        }
+    }
+}
+
+@Composable
+fun CategoryChoiceCard(
+    title: String,
+    subtitle: String,
+    accentColor: Color,
+    badge: String,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    var isFocused by remember { mutableStateOf(false) }
+
+    Column(
+        modifier = modifier
+            .height(210.dp)
+            .clip(RoundedCornerShape(16.dp))
+            .background(if (isFocused) Color(0xFF1E2636) else Color(0xFF161B26))
+            .border(
+                BorderStroke(
+                    width = if (isFocused) 3.dp else 1.dp,
+                    color = if (isFocused) accentColor else Color(0xFF283042)
+                ),
+                shape = RoundedCornerShape(16.dp)
+            )
+            .onFocusChanged { isFocused = it.isFocused }
+            .focusable()
+            .clickable { onClick() }
+            .padding(24.dp),
+        verticalArrangement = Arrangement.SpaceBetween
+    ) {
+        Text(
+            text = badge,
+            color = Color.White,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier
+                .background(accentColor, RoundedCornerShape(6.dp))
+                .padding(horizontal = 10.dp, vertical = 4.dp)
+        )
+
+        Column {
+            Text(
+                text = title,
+                color = Color.White,
+                fontSize = 26.sp,
+                fontWeight = FontWeight.Bold
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = subtitle,
+                color = Color.LightGray,
+                fontSize = 14.sp
+            )
+        }
+    }
+}
+
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+fun SportsPortalScreen(
+    onBackToLauncher: () -> Unit
+) {
+    var activeSportStream by remember { mutableStateOf<ResolvedStream?>(null) }
+    var useExoPlayerHandoff by remember { mutableStateOf(true) }
+    var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var pageTitle by remember { mutableStateOf("Live Sports") }
+    var lastCapturedUrl by remember { mutableStateOf<String?>(null) }
+
+    val currentStream = activeSportStream
+    if (currentStream != null) {
+        VideoPlayerScreen(
+            stream = currentStream,
+            onProgressUpdate = { _, _ -> },
+            onBack = {
+                activeSportStream = null
+            }
+        )
+        return
+    }
+
+    BackHandler {
+        val wv = webViewRef
+        if (wv != null && wv.canGoBack()) {
+            lastCapturedUrl = null
+            wv.goBack()
+        } else {
+            onBackToLauncher()
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xFF0D0F14))
+    ) {
+        // Top Navigation Bar
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(Color(0xFF161B26))
+                .padding(horizontal = 20.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                OutlinedButton(
+                    onClick = onBackToLauncher,
+                    border = BorderStroke(1.dp, Color(0xFF374151)),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                ) {
+                    Text("‹ Categories", color = Color.White, fontSize = 13.sp)
+                }
+                Spacer(modifier = Modifier.width(12.dp))
+                Column {
+                    Text(
+                        text = pageTitle,
+                        color = Color.White,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = if (useExoPlayerHandoff) {
+                            "Auto-launches native player when stream starts"
+                        } else {
+                            "Playing directly in web view"
+                        },
+                        color = Color(0xFF6EE7B7),
+                        fontSize = 11.sp
+                    )
+                }
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    onClick = { useExoPlayerHandoff = !useExoPlayerHandoff },
+                    border = BorderStroke(1.dp, Color(0xFF10B981)),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                ) {
+                    Text(
+                        text = if (useExoPlayerHandoff) "Native Player: ON" else "Native Player: OFF",
+                        color = Color.White,
+                        fontSize = 12.sp
+                    )
+                }
+
+                OutlinedButton(
+                    onClick = {
+                        lastCapturedUrl = null
+                        webViewRef?.loadUrl("https://strmcrnr.st/")
+                    },
+                    border = BorderStroke(1.dp, Color(0xFF374151)),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                ) {
+                    Text("Home", color = Color.LightGray, fontSize = 12.sp)
+                }
+            }
+        }
+
+        AndroidView(
+            modifier = Modifier.fillMaxSize(),
+            factory = { context ->
+                WebView(context).apply {
+                    webViewRef = this
+                    setBackgroundColor(android.graphics.Color.parseColor("#0D0F14"))
+                    isFocusable = true
+                    isFocusableInTouchMode = true
+                    requestFocus()
+
+                    settings.apply {
+                        javaScriptEnabled = true
+                        domStorageEnabled = true
+                        databaseEnabled = true
+                        mediaPlaybackRequiresUserGesture = false
+                        mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                        userAgentString =
+                            "Mozilla/5.0 (Linux; Android 14; Android TV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+                    }
+
+                    webChromeClient = object : WebChromeClient() {
+                        override fun onReceivedTitle(view: WebView?, title: String?) {
+                            if (!title.isNullOrBlank()) {
+                                pageTitle = title
+                            }
+                        }
+                    }
+
+                    webViewClient = object : WebViewClient() {
+                        override fun shouldOverrideUrlLoading(
+                            view: WebView?,
+                            request: WebResourceRequest?
+                        ): Boolean {
+                            val nextUrl = request?.url?.toString() ?: return false
+                            val lower = nextUrl.lowercase()
+                            val isAdRedirect = lower.contains("doubleclick") ||
+                                lower.contains("popads") ||
+                                lower.contains("popcash") ||
+                                lower.contains("adsterra") ||
+                                lower.contains("propellerads") ||
+                                lower.contains("exoclick") ||
+                                lower.contains("bet365") ||
+                                lower.contains("1xbet")
+                            return isAdRedirect
+                        }
+
+                        override fun shouldInterceptRequest(
+                            view: WebView?,
+                            request: WebResourceRequest?
+                        ): WebResourceResponse? {
+                            val url = request?.url?.toString() ?: return null
+                            val lower = url.lowercase()
+
+                            val isAd = lower.contains("google-analytics") ||
+                                lower.contains("doubleclick") ||
+                                lower.contains("googlesyndication") ||
+                                lower.contains("popads") ||
+                                lower.contains("popcash") ||
+                                lower.contains("adsterra") ||
+                                lower.contains("propellerads") ||
+                                lower.contains("exoclick") ||
+                                lower.contains("yandex")
+
+                            if (isAd) {
+                                return WebResourceResponse("text/plain", "UTF-8", ByteArrayInputStream(ByteArray(0)))
+                            }
+
+                            if (!useExoPlayerHandoff) return null
+
+                            val isStaticAsset = lower.endsWith(".js") ||
+                                lower.endsWith(".css") ||
+                                lower.endsWith(".png") ||
+                                lower.endsWith(".jpg") ||
+                                lower.endsWith(".webp") ||
+                                lower.endsWith(".svg") ||
+                                lower.endsWith(".vtt") ||
+                                lower.endsWith(".ts")
+
+                            val isStream = !isStaticAsset && (
+                                lower.contains(".m3u8") ||
+                                lower.contains(".mp4") ||
+                                lower.contains("m3u8") ||
+                                lower.contains("/playlist/") ||
+                                lower.contains("/manifest/")
+                            )
+
+                            if (isStream && url != lastCapturedUrl) {
+                                lastCapturedUrl = url
+                                val headers = request.requestHeaders ?: emptyMap()
+                                val referer = headers["Referer"] ?: headers["referer"] ?: "https://strmcrnr.st/"
+                                val origin = headers["Origin"] ?: headers["origin"] ?: ""
+
+                                post {
+                                    stopLoading()
+                                    activeSportStream = ResolvedStream(
+                                        streamUrl = url,
+                                        referer = referer,
+                                        origin = origin,
+                                        progressKey = "sport_live",
+                                        title = pageTitle,
+                                        subtitle = "Live Sports",
+                                        startPositionMs = 0L
+                                    )
+                                }
+                            }
+
+                            return null
+                        }
+                    }
+
+                    loadUrl("https://strmcrnr.st/")
+                }
+            }
+        )
+    }
+}
+
+@Composable
+fun FastWebTvApp(
+    onSwitchSection: () -> Unit
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
@@ -169,7 +532,6 @@ fun FastWebTvApp() {
         isCatalogLoading = false
     }
 
-    // Fast Cinemeta moviedb_id resolution + TV route fallback timer
     LaunchedEffect(streamTarget) {
         val target = streamTarget ?: return@LaunchedEffect
         candidateWatchUrls = emptyList()
@@ -177,7 +539,6 @@ fun FastWebTvApp() {
         revealWebPlayer = false
         lookupStatus = "Finding stream ID for ${target.item.title}..."
 
-        // Ensure episode list is loaded for series (needed if resumed directly from Continue Watching)
         if (target.item.mediaType == "series" && activeSeriesEpisodes.isEmpty()) {
             activeSeriesEpisodes = withContext(Dispatchers.IO) {
                 fetchSeriesEpisodes(target.item.id)
@@ -273,7 +634,7 @@ fun FastWebTvApp() {
         return
     }
 
-    // 2. Masked Stream Extractor Screen (Dark overlay + Auto-Server Switcher)
+    // 2. Masked Stream Extractor Screen
     val activeTarget = streamTarget
     if (activeTarget != null) {
         BackHandler {
@@ -434,7 +795,9 @@ fun FastWebTvApp() {
         return
     }
 
-    // 4. Main Home & Search Catalog Screen
+    // 4. Main TV / Film Catalog Screen
+    BackHandler { onSwitchSection() }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -445,12 +808,22 @@ fun FastWebTvApp() {
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Text(
-                text = "WebTV Library",
-                color = Color.White,
-                fontSize = 26.sp,
-                fontWeight = FontWeight.Bold
-            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                OutlinedButton(
+                    onClick = onSwitchSection,
+                    border = BorderStroke(1.dp, Color(0xFF374151)),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                ) {
+                    Text("‹ Categories", color = Color.White, fontSize = 13.sp)
+                }
+                Spacer(modifier = Modifier.width(14.dp))
+                Text(
+                    text = "TV / Film",
+                    color = Color.White,
+                    fontSize = 24.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
 
             OutlinedTextField(
                 value = searchQuery,
@@ -490,7 +863,7 @@ fun FastWebTvApp() {
                 },
                 placeholder = { Text("Search movies & TV...", color = Color.Gray) },
                 singleLine = true,
-                modifier = Modifier.width(340.dp),
+                modifier = Modifier.width(300.dp),
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedTextColor = Color.White,
                     unfocusedTextColor = Color.White,
