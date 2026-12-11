@@ -3,6 +3,7 @@ package com.example.webtvlibrary
 import android.annotation.SuppressLint
 import android.content.Context
 import android.os.Bundle
+import android.view.KeyEvent
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -29,6 +30,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
@@ -275,9 +278,33 @@ fun SportsPortalScreen(
     var showRawWebView by remember { mutableStateOf(false) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var lastCapturedUrl by remember { mutableStateOf<String?>(null) }
-    var statusText by remember { mutableStateOf("Loading live matches...") }
+    var statusText by remember { mutableStateOf("Loading live matches from ppv.st...") }
+    val webFocusRequester = remember { FocusRequester() }
 
     val isOnHome = currentPageUrl.trimEnd('/') == SPORTS_BASE_URL.trimEnd('/')
+
+    // Transfer D-pad focus directly into the WebView whenever Page View is toggled ON
+    LaunchedEffect(showRawWebView) {
+        if (showRawWebView) {
+            delay(150)
+            runCatching { webFocusRequester.requestFocus() }
+            webViewRef?.apply {
+                isFocusable = true
+                isFocusableInTouchMode = true
+                requestFocus()
+            }
+        }
+    }
+
+    // Timeout fallback if ppv.st takes > 12s to expose links
+    LaunchedEffect(currentPageUrl, isLoadingPage) {
+        if (isLoadingPage) {
+            delay(12_000)
+            if (isLoadingPage) {
+                isLoadingPage = false
+            }
+        }
+    }
 
     // 1. Fullscreen Native ExoPlayer when stream resolves
     val currentStream = activeSportStream
@@ -324,7 +351,7 @@ fun SportsPortalScreen(
             .fillMaxSize()
             .background(Color(0xFF0D0F14))
     ) {
-        // Hidden pop-up-proof WebView that scrapes links & sniffs .m3u8/.mp4 streams
+        // WebView with D-Pad spatial focus support + dynamic JS scraper
         key(currentPageUrl) {
             Box(
                 modifier = Modifier
@@ -332,13 +359,33 @@ fun SportsPortalScreen(
                     .alpha(if (showRawWebView) 1f else 0.01f)
             ) {
                 AndroidView(
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .focusRequester(webFocusRequester)
+                        .focusable(),
                     factory = { context ->
-                        WebView(context).apply {
+                        object : WebView(context) {
+                            override fun dispatchKeyEvent(event: KeyEvent?): Boolean {
+                                // Allow TV D-pad directional & center keys to scroll/click inside WebView
+                                if (event != null && showRawWebView) {
+                                    when (event.keyCode) {
+                                        KeyEvent.KEYCODE_DPAD_UP,
+                                        KeyEvent.KEYCODE_DPAD_DOWN,
+                                        KeyEvent.KEYCODE_DPAD_LEFT,
+                                        KeyEvent.KEYCODE_DPAD_RIGHT,
+                                        KeyEvent.KEYCODE_DPAD_CENTER,
+                                        KeyEvent.KEYCODE_ENTER -> {
+                                            return super.dispatchKeyEvent(event)
+                                        }
+                                    }
+                                }
+                                return super.dispatchKeyEvent(event)
+                            }
+                        }.apply {
                             webViewRef = this
                             setBackgroundColor(android.graphics.Color.parseColor("#0D0F14"))
-                            isFocusable = showRawWebView
-                            isFocusableInTouchMode = showRawWebView
+                            isFocusable = true
+                            isFocusableInTouchMode = true
 
                             settings.apply {
                                 javaScriptEnabled = true
@@ -348,8 +395,9 @@ fun SportsPortalScreen(
                                 javaScriptCanOpenWindowsAutomatically = false
                                 mediaPlaybackRequiresUserGesture = false
                                 mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                                // Desktop-friendly UA so ppv.st renders full match tables instead of collapsed mobile menus
                                 userAgentString =
-                                    "Mozilla/5.0 (Linux; Android 14; Android TV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+                                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
                             }
 
                             addJavascriptInterface(
@@ -360,22 +408,22 @@ fun SportsPortalScreen(
                                             try {
                                                 val arr = JSONArray(jsonStr)
                                                 val parsed = mutableListOf<SportEventLink>()
-                                                val seenUrls = mutableSetOf<String>()
+                                                val seenKeys = mutableSetOf<String>()
                                                 for (i in 0 until arr.length()) {
                                                     val obj = arr.getJSONObject(i)
                                                     val title = obj.optString("title", "").trim()
                                                     val href = obj.optString("url", "").trim()
-                                                    val cat = obj.optString("category", "Live").trim()
-                                                    if (title.length >= 2 && href.startsWith("http") && seenUrls.add(href)) {
+                                                    val cat = obj.optString("category", "Live Event").trim()
+                                                    val key = "$title|$href"
+                                                    if (title.length >= 2 && seenKeys.add(key)) {
                                                         parsed.add(SportEventLink(title = title, category = cat, url = href))
                                                     }
                                                 }
                                                 if (parsed.isNotEmpty()) {
                                                     scrapedLinks = parsed
+                                                    isLoadingPage = false
                                                 }
-                                                isLoadingPage = false
                                             } catch (_: Exception) {
-                                                isLoadingPage = false
                                             }
                                         }
                                     }
@@ -399,7 +447,7 @@ fun SportsPortalScreen(
                                 ): Boolean {
                                     val nextUrl = request?.url?.toString() ?: return true
                                     val lower = nextUrl.lowercase()
-                                    val isInternal = lower.contains(SPORTS_DOMAIN)
+                                    val isInternal = lower.contains(SPORTS_DOMAIN) || lower.contains("ppv.")
                                     if (isInternal) {
                                         post {
                                             isLoadingPage = true
@@ -412,50 +460,79 @@ fun SportsPortalScreen(
 
                                 override fun onPageFinished(view: WebView?, url: String?) {
                                     super.onPageFinished(view, url)
-                                    val scrapeAndCleanJs = """
+                                    // Poll & observe DOM changes so dynamically loaded ppv.st cards are captured reliably
+                                    val observerAndNavJs = """
                                         (function() {
-                                            document.querySelectorAll('ins, .adsbygoogle, [id*="ad-"], [class*="popup"], [class*="overlay-ad"]').forEach(function(el) {
-                                                el.remove();
-                                            });
-
-                                            var results = [];
-                                            var links = document.querySelectorAll('a[href]');
-                                            links.forEach(function(a) {
-                                                var href = a.href || '';
-                                                var text = (a.innerText || a.textContent || '').replace(/\s+/g, ' ').trim();
-                                                if (!href.includes('$SPORTS_DOMAIN')) return;
-                                                if (href.endsWith('$SPORTS_DOMAIN/') || href.endsWith('$SPORTS_DOMAIN')) return;
-                                                if (text.length < 2 || text.length > 120) return;
-                                                var lowerText = text.toLowerCase();
-                                                if (lowerText === 'home' || lowerText === 'discord' || lowerText === 'telegram' || lowerText === 'privacy' || lowerText === 'dmca' || lowerText === 'contact') return;
-
-                                                var parent = a.closest('div, li, tr, section');
-                                                var cat = 'Match / Stream';
-                                                if (parent) {
-                                                    var heading = parent.querySelector('h1, h2, h3, h4, .league, .category, .sport');
-                                                    if (heading && heading.innerText && heading.innerText.trim().length < 40) {
-                                                        cat = heading.innerText.trim();
-                                                    }
-                                                }
-                                                results.push({ title: text, url: href, category: cat });
-                                            });
-
-                                            if (window.SportsBridge) {
-                                                window.SportsBridge.onLinksScraped(JSON.stringify(results));
+                                            // Inject TV D-pad focus highlight style for Page View mode
+                                            if (!document.getElementById('tv-dpad-style')) {
+                                                var style = document.createElement('style');
+                                                style.id = 'tv-dpad-style';
+                                                style.innerHTML = 'a:focus, button:focus, [tabindex]:focus { outline: 3px solid #10B981 !important; outline-offset: 2px !important; background-color: rgba(16,185,129,0.2) !important; }';
+                                                document.head.appendChild(style);
                                             }
 
+                                            function cleanAndScan() {
+                                                document.querySelectorAll('ins, .adsbygoogle, [id*="ad-"], [class*="popup"], [class*="overlay-ad"]').forEach(function(el) {
+                                                    el.remove();
+                                                });
+
+                                                // Make cards/buttons focusable for TV D-pad in Page View
+                                                document.querySelectorAll('a, button, [onclick], .card, .match, .event').forEach(function(el) {
+                                                    if (!el.hasAttribute('tabindex')) {
+                                                        el.setAttribute('tabindex', '0');
+                                                    }
+                                                });
+
+                                                var results = [];
+                                                var elements = document.querySelectorAll('a[href], [data-href], [onclick]');
+                                                elements.forEach(function(el) {
+                                                    var href = el.href || el.getAttribute('data-href') || '';
+                                                    if (!href && el.getAttribute('onclick')) {
+                                                        var m = el.getAttribute('onclick').match(/['"](https?:\/\/[^'"]+|\/[^'"]+)['"]/);
+                                                        if (m) href = new URL(m[1], window.location.origin).href;
+                                                    }
+                                                    if (!href || !href.startsWith('http')) return;
+                                                    if (!href.includes('ppv.')) return;
+                                                    if (href.replace(/\/$/, '') === window.location.origin) return;
+
+                                                    var text = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+                                                    if (text.length < 2 || text.length > 140) return;
+                                                    var lowerText = text.toLowerCase();
+                                                    if (['home', 'discord', 'telegram', 'privacy', 'dmca', 'contact', 'terms', 'login'].includes(lowerText)) return;
+
+                                                    var parent = el.closest('section, table, .category, .league, div');
+                                                    var cat = 'Live Event';
+                                                    if (parent) {
+                                                        var h = parent.querySelector('h1, h2, h3, h4, .title, .header');
+                                                        if (h && h.innerText && h.innerText.trim().length > 1 && h.innerText.trim().length < 45) {
+                                                            cat = h.innerText.trim();
+                                                        }
+                                                    }
+                                                    results.push({ title: text, url: href, category: cat });
+                                                });
+
+                                                if (results.length > 0 && window.SportsBridge) {
+                                                    window.SportsBridge.onLinksScraped(JSON.stringify(results));
+                                                }
+                                            }
+
+                                            cleanAndScan();
+                                            setTimeout(cleanAndScan, 1500);
+                                            setTimeout(cleanAndScan, 3500);
+                                            setTimeout(cleanAndScan, 6000);
+
+                                            // Auto-click play buttons on stream pages
                                             setTimeout(function() {
-                                                var btns = document.querySelectorAll('button, .play-btn, .vjs-big-play-button');
-                                                btns.forEach(function(b) {
+                                                document.querySelectorAll('button, .play-btn, .vjs-big-play-button').forEach(function(b) {
                                                     var t = (b.innerText || b.getAttribute('aria-label') || '').toLowerCase();
                                                     if (t.includes('play') || t.includes('unmute') || t.includes('watch')) {
                                                         b.click();
                                                     }
                                                 });
-                                            }, 1500);
+                                            }, 2000);
                                         })();
                                     """.trimIndent()
-                                    view?.evaluateJavascript(scrapeAndCleanJs, null)
+                                    view?.evaluateJavascript(observerAndNavJs, null)
                                 }
 
                                 override fun shouldInterceptRequest(
@@ -474,7 +551,6 @@ fun SportsPortalScreen(
                                         lower.contains("propellerads") ||
                                         lower.contains("exoclick") ||
                                         lower.contains("yandex") ||
-                                        lower.contains("mc.yandex") ||
                                         lower.contains("histats") ||
                                         lower.contains("acscdn") ||
                                         lower.contains("onclick")
@@ -571,7 +647,7 @@ fun SportsPortalScreen(
 
                         Column {
                             Text(
-                                text = selectedMatchTitle ?: "Live Sports",
+                                text = selectedMatchTitle ?: "Live Sports (ppv.st)",
                                 color = Color.White,
                                 fontSize = 22.sp,
                                 fontWeight = FontWeight.Bold,
@@ -579,7 +655,7 @@ fun SportsPortalScreen(
                                 overflow = TextOverflow.Ellipsis
                             )
                             Text(
-                                text = "Pop-ups blocked • Click any match or stream link to play",
+                                text = "Pop-ups blocked • Select any match or stream link",
                                 color = Color(0xFF6EE7B7),
                                 fontSize = 12.sp
                             )
@@ -649,9 +725,9 @@ fun SportsPortalScreen(
                             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                 Text(
                                     text = if (!isOnHome) {
-                                        "Waiting for stream to start — or tap 'Page View' to pick a player button"
+                                        "Waiting for stream to start — or open Page View to select the stream with your D-pad"
                                     } else {
-                                        "No match links found right now."
+                                        "No match links detected yet. Open Page View or hit Refresh."
                                     },
                                     color = Color.LightGray,
                                     fontSize = 16.sp
@@ -734,14 +810,31 @@ fun SportsPortalScreen(
                 }
             }
         } else {
-            Button(
-                onClick = { showRawWebView = false },
-                colors = ButtonDefaults.buttonColors(containerColor = Color(0xCC1F2937)),
+            // Top bar in Page View with D-Pad Up/Down scroll controls + Back to Clean List
+            Row(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
-                    .padding(16.dp)
+                    .padding(16.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Text("Back to Clean List", color = Color.White)
+                Button(
+                    onClick = { webViewRef?.scrollBy(0, -350) },
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xCC1F2937))
+                ) {
+                    Text("▲ Scroll Up", color = Color.White, fontSize = 12.sp)
+                }
+                Button(
+                    onClick = { webViewRef?.scrollBy(0, 350) },
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xCC1F2937))
+                ) {
+                    Text("▼ Scroll Down", color = Color.White, fontSize = 12.sp)
+                }
+                Button(
+                    onClick = { showRawWebView = false },
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xCC10B981))
+                ) {
+                    Text("Back to Clean List", color = Color.White, fontSize = 12.sp)
+                }
             }
         }
     }
