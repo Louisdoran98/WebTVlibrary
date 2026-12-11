@@ -2,6 +2,7 @@ package com.example.webtvlibrary
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.Bitmap
 import android.os.Bundle
 import android.view.KeyEvent
 import android.webkit.JavascriptInterface
@@ -351,7 +352,7 @@ fun SportsPortalScreen(
             .fillMaxSize()
             .background(Color(0xFF0D0F14))
     ) {
-        // WebView with D-Pad spatial focus support + dynamic JS scraper
+        // WebView with D-Pad spatial focus support, anti-sandbox iframe bypass, and dynamic JS scraper
         key(currentPageUrl) {
             Box(
                 modifier = Modifier
@@ -366,7 +367,6 @@ fun SportsPortalScreen(
                     factory = { context ->
                         object : WebView(context) {
                             override fun dispatchKeyEvent(event: KeyEvent?): Boolean {
-                                // Allow TV D-pad directional & center keys to scroll/click inside WebView
                                 if (event != null && showRawWebView) {
                                     when (event.keyCode) {
                                         KeyEvent.KEYCODE_DPAD_UP,
@@ -395,9 +395,9 @@ fun SportsPortalScreen(
                                 javaScriptCanOpenWindowsAutomatically = false
                                 mediaPlaybackRequiresUserGesture = false
                                 mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-                                // Desktop-friendly UA so ppv.st renders full match tables instead of collapsed mobile menus
+                                // Genuine Android Chrome UA so ppv.st embeds don't block the player
                                 userAgentString =
-                                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+                                    "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
                             }
 
                             addJavascriptInterface(
@@ -441,6 +441,23 @@ fun SportsPortalScreen(
                             }
 
                             webViewClient = object : WebViewClient() {
+                                override fun onPageStarted(
+                                    view: WebView?,
+                                    url: String?,
+                                    favicon: Bitmap?
+                                ) {
+                                    super.onPageStarted(view, url, favicon)
+                                    // Spoof window.frameElement = null before page scripts run
+                                    view?.evaluateJavascript(
+                                        """
+                                        try {
+                                            Object.defineProperty(window, 'frameElement', { get: function() { return null; } });
+                                        } catch(e) {}
+                                        """.trimIndent(),
+                                        null
+                                    )
+                                }
+
                                 override fun shouldOverrideUrlLoading(
                                     view: WebView?,
                                     request: WebResourceRequest?
@@ -460,9 +477,14 @@ fun SportsPortalScreen(
 
                                 override fun onPageFinished(view: WebView?, url: String?) {
                                     super.onPageFinished(view, url)
-                                    // Poll & observe DOM changes so dynamically loaded ppv.st cards are captured reliably
                                     val observerAndNavJs = """
                                         (function() {
+                                            // Strip sandbox attributes on iframe tags and reload them
+                                            document.querySelectorAll('iframe[sandbox]').forEach(function(ifr) {
+                                                ifr.removeAttribute('sandbox');
+                                                ifr.src = ifr.src;
+                                            });
+
                                             // Inject TV D-pad focus highlight style for Page View mode
                                             if (!document.getElementById('tv-dpad-style')) {
                                                 var style = document.createElement('style');
@@ -474,6 +496,11 @@ fun SportsPortalScreen(
                                             function cleanAndScan() {
                                                 document.querySelectorAll('ins, .adsbygoogle, [id*="ad-"], [class*="popup"], [class*="overlay-ad"]').forEach(function(el) {
                                                     el.remove();
+                                                });
+
+                                                document.querySelectorAll('iframe[sandbox]').forEach(function(ifr) {
+                                                    ifr.removeAttribute('sandbox');
+                                                    ifr.src = ifr.src;
                                                 });
 
                                                 // Make cards/buttons focusable for TV D-pad in Page View
@@ -498,7 +525,7 @@ fun SportsPortalScreen(
                                                     var text = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
                                                     if (text.length < 2 || text.length > 140) return;
                                                     var lowerText = text.toLowerCase();
-                                                    if (['home', 'discord', 'telegram', 'privacy', 'dmca', 'contact', 'terms', 'login'].includes(lowerText)) return;
+                                                    if (['home', 'discord', 'telegram', 'privacy', 'dmca', 'contact', 'terms', 'login', 'register'].includes(lowerText)) return;
 
                                                     var parent = el.closest('section, table, .category, .league, div');
                                                     var cat = 'Live Event';
@@ -810,7 +837,6 @@ fun SportsPortalScreen(
                 }
             }
         } else {
-            // Top bar in Page View with D-Pad Up/Down scroll controls + Back to Clean List
             Row(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
@@ -1834,7 +1860,7 @@ fun InteractiveStreamSniffer(
                         mediaPlaybackRequiresUserGesture = false
                         mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
                         userAgentString =
-                            "Mozilla/5.0 (Linux; Android 14; Android TV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+                            "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
                     }
 
                     webChromeClient = object : WebChromeClient() {
