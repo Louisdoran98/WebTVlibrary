@@ -3,6 +3,7 @@ package com.example.webtvlibrary
 import android.annotation.SuppressLint
 import android.content.Context
 import android.os.Bundle
+import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -98,6 +99,12 @@ data class StreamTarget(
     val episode: Int = 1,
     val episodeTitle: String = "",
     val resumePositionMs: Long = 0L
+)
+
+data class SportEventLink(
+    val title: String,
+    val category: String,
+    val url: String
 )
 
 class MainActivity : ComponentActivity() {
@@ -257,11 +264,19 @@ fun SportsPortalScreen(
     onBackToLauncher: () -> Unit
 ) {
     var activeSportStream by remember { mutableStateOf<ResolvedStream?>(null) }
-    var useExoPlayerHandoff by remember { mutableStateOf(true) }
+    var currentPageUrl by remember { mutableStateOf("https://strmcrnr.st/") }
+    var selectedMatchTitle by remember { mutableStateOf<String?>(null) }
+    var scrapedLinks by remember { mutableStateOf<List<SportEventLink>>(emptyList()) }
+    var isLoadingPage by remember { mutableStateOf(true) }
+    var searchQuery by remember { mutableStateOf("") }
+    var showRawWebView by remember { mutableStateOf(false) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
-    var pageTitle by remember { mutableStateOf("Live Sports") }
     var lastCapturedUrl by remember { mutableStateOf<String?>(null) }
+    var statusText by remember { mutableStateOf("Loading live matches...") }
 
+    val isOnHome = currentPageUrl.trimEnd('/') == "https://strmcrnr.st"
+
+    // 1. Fullscreen Native ExoPlayer when stream resolves
     val currentStream = activeSportStream
     if (currentStream != null) {
         VideoPlayerScreen(
@@ -275,199 +290,466 @@ fun SportsPortalScreen(
     }
 
     BackHandler {
-        val wv = webViewRef
-        if (wv != null && wv.canGoBack()) {
-            lastCapturedUrl = null
-            wv.goBack()
-        } else {
-            onBackToLauncher()
+        when {
+            showRawWebView -> showRawWebView = false
+            !isOnHome -> {
+                lastCapturedUrl = null
+                selectedMatchTitle = null
+                scrapedLinks = emptyList()
+                isLoadingPage = true
+                statusText = "Returning to match list..."
+                currentPageUrl = "https://strmcrnr.st/"
+                webViewRef?.loadUrl("https://strmcrnr.st/")
+            }
+            else -> onBackToLauncher()
         }
     }
 
-    Column(
+    val filteredLinks = remember(scrapedLinks, searchQuery) {
+        if (searchQuery.isBlank()) {
+            scrapedLinks
+        } else {
+            val q = searchQuery.trim().lowercase()
+            scrapedLinks.filter {
+                it.title.lowercase().contains(q) || it.category.lowercase().contains(q)
+            }
+        }
+    }
+
+    Box(
         modifier = Modifier
             .fillMaxSize()
             .background(Color(0xFF0D0F14))
     ) {
-        // Top Navigation Bar
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(Color(0xFF161B26))
-                .padding(horizontal = 20.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                OutlinedButton(
-                    onClick = onBackToLauncher,
-                    border = BorderStroke(1.dp, Color(0xFF374151)),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
-                ) {
-                    Text("‹ Categories", color = Color.White, fontSize = 13.sp)
-                }
-                Spacer(modifier = Modifier.width(12.dp))
-                Column {
-                    Text(
-                        text = pageTitle,
-                        color = Color.White,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = if (useExoPlayerHandoff) {
-                            "Auto-launches native player when stream starts"
-                        } else {
-                            "Playing directly in web view"
-                        },
-                        color = Color(0xFF6EE7B7),
-                        fontSize = 11.sp
-                    )
-                }
-            }
+        // Hidden pop-up-proof WebView that scrapes links & sniffs .m3u8/.mp4 streams
+        key(currentPageUrl) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .alpha(if (showRawWebView) 1f else 0.01f)
+            ) {
+                AndroidView(
+                    modifier = Modifier.fillMaxSize(),
+                    factory = { context ->
+                        WebView(context).apply {
+                            webViewRef = this
+                            setBackgroundColor(android.graphics.Color.parseColor("#0D0F14"))
+                            isFocusable = showRawWebView
+                            isFocusableInTouchMode = showRawWebView
 
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(
-                    onClick = { useExoPlayerHandoff = !useExoPlayerHandoff },
-                    border = BorderStroke(1.dp, Color(0xFF10B981)),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
-                ) {
-                    Text(
-                        text = if (useExoPlayerHandoff) "Native Player: ON" else "Native Player: OFF",
-                        color = Color.White,
-                        fontSize = 12.sp
-                    )
-                }
-
-                OutlinedButton(
-                    onClick = {
-                        lastCapturedUrl = null
-                        webViewRef?.loadUrl("https://strmcrnr.st/")
-                    },
-                    border = BorderStroke(1.dp, Color(0xFF374151)),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
-                ) {
-                    Text("Home", color = Color.LightGray, fontSize = 12.sp)
-                }
-            }
-        }
-
-        AndroidView(
-            modifier = Modifier.fillMaxSize(),
-            factory = { context ->
-                WebView(context).apply {
-                    webViewRef = this
-                    setBackgroundColor(android.graphics.Color.parseColor("#0D0F14"))
-                    isFocusable = true
-                    isFocusableInTouchMode = true
-                    requestFocus()
-
-                    settings.apply {
-                        javaScriptEnabled = true
-                        domStorageEnabled = true
-                        databaseEnabled = true
-                        mediaPlaybackRequiresUserGesture = false
-                        mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-                        userAgentString =
-                            "Mozilla/5.0 (Linux; Android 14; Android TV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-                    }
-
-                    webChromeClient = object : WebChromeClient() {
-                        override fun onReceivedTitle(view: WebView?, title: String?) {
-                            if (!title.isNullOrBlank()) {
-                                pageTitle = title
-                            }
-                        }
-                    }
-
-                    webViewClient = object : WebViewClient() {
-                        override fun shouldOverrideUrlLoading(
-                            view: WebView?,
-                            request: WebResourceRequest?
-                        ): Boolean {
-                            val nextUrl = request?.url?.toString() ?: return false
-                            val lower = nextUrl.lowercase()
-                            val isAdRedirect = lower.contains("doubleclick") ||
-                                lower.contains("popads") ||
-                                lower.contains("popcash") ||
-                                lower.contains("adsterra") ||
-                                lower.contains("propellerads") ||
-                                lower.contains("exoclick") ||
-                                lower.contains("bet365") ||
-                                lower.contains("1xbet")
-                            return isAdRedirect
-                        }
-
-                        override fun shouldInterceptRequest(
-                            view: WebView?,
-                            request: WebResourceRequest?
-                        ): WebResourceResponse? {
-                            val url = request?.url?.toString() ?: return null
-                            val lower = url.lowercase()
-
-                            val isAd = lower.contains("google-analytics") ||
-                                lower.contains("doubleclick") ||
-                                lower.contains("googlesyndication") ||
-                                lower.contains("popads") ||
-                                lower.contains("popcash") ||
-                                lower.contains("adsterra") ||
-                                lower.contains("propellerads") ||
-                                lower.contains("exoclick") ||
-                                lower.contains("yandex")
-
-                            if (isAd) {
-                                return WebResourceResponse("text/plain", "UTF-8", ByteArrayInputStream(ByteArray(0)))
+                            settings.apply {
+                                javaScriptEnabled = true
+                                domStorageEnabled = true
+                                databaseEnabled = true
+                                // Completely block all window.open / target="_blank" pop-ups
+                                setSupportMultipleWindows(false)
+                                javaScriptCanOpenWindowsAutomatically = false
+                                mediaPlaybackRequiresUserGesture = false
+                                mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                                userAgentString =
+                                    "Mozilla/5.0 (Linux; Android 14; Android TV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
                             }
 
-                            if (!useExoPlayerHandoff) return null
-
-                            val isStaticAsset = lower.endsWith(".js") ||
-                                lower.endsWith(".css") ||
-                                lower.endsWith(".png") ||
-                                lower.endsWith(".jpg") ||
-                                lower.endsWith(".webp") ||
-                                lower.endsWith(".svg") ||
-                                lower.endsWith(".vtt") ||
-                                lower.endsWith(".ts")
-
-                            val isStream = !isStaticAsset && (
-                                lower.contains(".m3u8") ||
-                                lower.contains(".mp4") ||
-                                lower.contains("m3u8") ||
-                                lower.contains("/playlist/") ||
-                                lower.contains("/manifest/")
+                            addJavascriptInterface(
+                                object {
+                                    @JavascriptInterface
+                                    fun onLinksScraped(jsonStr: String) {
+                                        post {
+                                            try {
+                                                val arr = JSONArray(jsonStr)
+                                                val parsed = mutableListOf<SportEventLink>()
+                                                val seenUrls = mutableSetOf<String>()
+                                                for (i in 0 until arr.length()) {
+                                                    val obj = arr.getJSONObject(i)
+                                                    val title = obj.optString("title", "").trim()
+                                                    val href = obj.optString("url", "").trim()
+                                                    val cat = obj.optString("category", "Live").trim()
+                                                    if (title.length >= 2 && href.startsWith("http") && seenUrls.add(href)) {
+                                                        parsed.add(SportEventLink(title = title, category = cat, url = href))
+                                                    }
+                                                }
+                                                if (parsed.isNotEmpty()) {
+                                                    scrapedLinks = parsed
+                                                }
+                                                isLoadingPage = false
+                                            } catch (_: Exception) {
+                                                isLoadingPage = false
+                                            }
+                                        }
+                                    }
+                                },
+                                "SportsBridge"
                             )
 
-                            if (isStream && url != lastCapturedUrl) {
-                                lastCapturedUrl = url
-                                val headers = request.requestHeaders ?: emptyMap()
-                                val referer = headers["Referer"] ?: headers["referer"] ?: "https://strmcrnr.st/"
-                                val origin = headers["Origin"] ?: headers["origin"] ?: ""
+                            webChromeClient = object : WebChromeClient() {
+                                // Reject any attempt to open a new pop-up window
+                                override fun onCreateWindow(
+                                    view: WebView?,
+                                    isDialog: Boolean,
+                                    isUserGesture: Boolean,
+                                    resultMsg: android.os.Message?
+                                ): Boolean = false
+                            }
 
-                                post {
-                                    stopLoading()
-                                    activeSportStream = ResolvedStream(
-                                        streamUrl = url,
-                                        referer = referer,
-                                        origin = origin,
-                                        progressKey = "sport_live",
-                                        title = pageTitle,
-                                        subtitle = "Live Sports",
-                                        startPositionMs = 0L
+                            webViewClient = object : WebViewClient() {
+                                override fun shouldOverrideUrlLoading(
+                                    view: WebView?,
+                                    request: WebResourceRequest?
+                                ): Boolean {
+                                    val nextUrl = request?.url?.toString() ?: return true
+                                    val lower = nextUrl.lowercase()
+                                    // Allow strmcrnr.st navigation, block external ad redirects
+                                    val isInternal = lower.contains("strmcrnr.st")
+                                    if (isInternal) {
+                                        post {
+                                            isLoadingPage = true
+                                            currentPageUrl = nextUrl
+                                        }
+                                        return false
+                                    }
+                                    return true
+                                }
+
+                                override fun onPageFinished(view: WebView?, url: String?) {
+                                    super.onPageFinished(view, url)
+                                    // Scrape clean match/stream links & auto-click any unmuted/play button on match pages
+                                    val scrapeAndCleanJs = """
+                                        (function() {
+                                            // Remove floating ad overlays/iframes
+                                            document.querySelectorAll('ins, .adsbygoogle, [id*="ad-"], [class*="popup"], [class*="overlay-ad"]').forEach(function(el) {
+                                                el.remove();
+                                            });
+
+                                            var results = [];
+                                            var links = document.querySelectorAll('a[href]');
+                                            links.forEach(function(a) {
+                                                var href = a.href || '';
+                                                var text = (a.innerText || a.textContent || '').replace(/\s+/g, ' ').trim();
+                                                if (!href.includes('strmcrnr.st')) return;
+                                                if (href.endsWith('strmcrnr.st/') || href.endsWith('strmcrnr.st')) return;
+                                                if (text.length < 2 || text.length > 120) return;
+                                                var lowerText = text.toLowerCase();
+                                                if (lowerText === 'home' || lowerText === 'discord' || lowerText === 'telegram' || lowerText === 'privacy' || lowerText === 'dmca') return;
+
+                                                var parent = a.closest('div, li, tr, section');
+                                                var cat = 'Match / Stream';
+                                                if (parent) {
+                                                    var heading = parent.querySelector('h1, h2, h3, h4, .league, .category, .sport');
+                                                    if (heading && heading.innerText && heading.innerText.trim().length < 40) {
+                                                        cat = heading.innerText.trim();
+                                                    }
+                                                }
+                                                results.push({ title: text, url: href, category: cat });
+                                            });
+
+                                            if (window.SportsBridge) {
+                                                window.SportsBridge.onLinksScraped(JSON.stringify(results));
+                                            }
+
+                                            // Trigger play buttons automatically when inside a stream page
+                                            setTimeout(function() {
+                                                var btns = document.querySelectorAll('button, .play-btn, .vjs-big-play-button');
+                                                btns.forEach(function(b) {
+                                                    var t = (b.innerText || b.getAttribute('aria-label') || '').toLowerCase();
+                                                    if (t.includes('play') || t.includes('unmute') || t.includes('watch')) {
+                                                        b.click();
+                                                    }
+                                                });
+                                            }, 1500);
+                                        })();
+                                    """.trimIndent()
+                                    view?.evaluateJavascript(scrapeAndCleanJs, null)
+                                }
+
+                                override fun shouldInterceptRequest(
+                                    view: WebView?,
+                                    request: WebResourceRequest?
+                                ): WebResourceResponse? {
+                                    val url = request?.url?.toString() ?: return null
+                                    val lower = url.lowercase()
+
+                                    // Block ad scripts, trackers, and pop-under networks
+                                    val isAd = lower.contains("google-analytics") ||
+                                        lower.contains("doubleclick") ||
+                                        lower.contains("googlesyndication") ||
+                                        lower.contains("popads") ||
+                                        lower.contains("popcash") ||
+                                        lower.contains("adsterra") ||
+                                        lower.contains("propellerads") ||
+                                        lower.contains("exoclick") ||
+                                        lower.contains("yandex") ||
+                                        lower.contains("mc.yandex") ||
+                                        lower.contains("histats") ||
+                                        lower.contains("acscdn") ||
+                                        lower.contains("onclick")
+
+                                    if (isAd) {
+                                        return WebResourceResponse("text/plain", "UTF-8", ByteArrayInputStream(ByteArray(0)))
+                                    }
+
+                                    val isStaticAsset = lower.endsWith(".js") ||
+                                        lower.endsWith(".css") ||
+                                        lower.endsWith(".png") ||
+                                        lower.endsWith(".jpg") ||
+                                        lower.endsWith(".webp") ||
+                                        lower.endsWith(".svg") ||
+                                        lower.endsWith(".vtt") ||
+                                        lower.endsWith(".ts")
+
+                                    val isStream = !isStaticAsset && (
+                                        lower.contains(".m3u8") ||
+                                        lower.contains(".mp4") ||
+                                        lower.contains("m3u8") ||
+                                        lower.contains("/playlist/") ||
+                                        lower.contains("/manifest/")
                                     )
+
+                                    if (isStream && url != lastCapturedUrl) {
+                                        lastCapturedUrl = url
+                                        val headers = request.requestHeaders ?: emptyMap()
+                                        val referer = headers["Referer"] ?: headers["referer"] ?: currentPageUrl
+                                        val origin = headers["Origin"] ?: headers["origin"] ?: ""
+
+                                        post {
+                                            stopLoading()
+                                            activeSportStream = ResolvedStream(
+                                                streamUrl = url,
+                                                referer = referer,
+                                                origin = origin,
+                                                progressKey = "sport_live",
+                                                title = selectedMatchTitle ?: "Live Sports",
+                                                subtitle = "Live Stream",
+                                                startPositionMs = 0L
+                                            )
+                                        }
+                                    }
+
+                                    return null
                                 }
                             }
 
-                            return null
+                            loadUrl(currentPageUrl)
+                        }
+                    }
+                )
+            }
+        }
+
+        // Native Pop-up-Free Sports Directory UI
+        if (!showRawWebView) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color(0xFF0D0F14))
+                    .padding(horizontal = 32.dp, vertical = 20.dp)
+            ) {
+                // Header + Search Bar
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                        OutlinedButton(
+                            onClick = {
+                                if (!isOnHome) {
+                                    lastCapturedUrl = null
+                                    selectedMatchTitle = null
+                                    scrapedLinks = emptyList()
+                                    isLoadingPage = true
+                                    currentPageUrl = "https://strmcrnr.st/"
+                                } else {
+                                    onBackToLauncher()
+                                }
+                            },
+                            border = BorderStroke(1.dp, Color(0xFF374151)),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            Text(
+                                text = if (!isOnHome) "‹ All Matches" else "‹ Categories",
+                                color = Color.White,
+                                fontSize = 13.sp
+                            )
+                        }
+
+                        Spacer(modifier = Modifier.width(14.dp))
+
+                        Column {
+                            Text(
+                                text = selectedMatchTitle ?: "Live Sports",
+                                color = Color.White,
+                                fontSize = 22.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "Pop-ups blocked • Click any match or stream link to play",
+                                color = Color(0xFF6EE7B7),
+                                fontSize = 12.sp
+                            )
                         }
                     }
 
-                    loadUrl("https://strmcrnr.st/")
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = searchQuery,
+                            onValueChange = { searchQuery = it },
+                            placeholder = { Text("Filter matches...", color = Color.Gray) },
+                            singleLine = true,
+                            modifier = Modifier.width(240.dp),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedTextColor = Color.White,
+                                unfocusedTextColor = Color.White,
+                                focusedBorderColor = Color(0xFF10B981),
+                                unfocusedBorderColor = Color.DarkGray
+                            )
+                        )
+
+                        OutlinedButton(
+                            onClick = {
+                                lastCapturedUrl = null
+                                isLoadingPage = true
+                                webViewRef?.reload()
+                            },
+                            border = BorderStroke(1.dp, Color(0xFF374151))
+                        ) {
+                            Text("Refresh", color = Color.LightGray, fontSize = 12.sp)
+                        }
+
+                        OutlinedButton(
+                            onClick = { showRawWebView = true },
+                            border = BorderStroke(1.dp, Color(0xFF10B981))
+                        ) {
+                            Text("Page View", color = Color.White, fontSize = 12.sp)
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(20.dp))
+
+                when {
+                    isLoadingPage && filteredLinks.isEmpty() -> {
+                        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                CircularProgressIndicator(color = Color(0xFF10B981))
+                                Spacer(modifier = Modifier.height(14.dp))
+                                Text(
+                                    text = if (!isOnHome) {
+                                        "Extracting stream for ${selectedMatchTitle ?: "match"}..."
+                                    } else {
+                                        statusText
+                                    },
+                                    color = Color.White,
+                                    fontSize = 16.sp
+                                )
+                            }
+                        }
+                    }
+                    filteredLinks.isEmpty() -> {
+                        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Text(
+                                    text = if (!isOnHome) {
+                                        "Waiting for stream to start — or tap 'Page View' to pick a player button"
+                                    } else {
+                                        "No match links found right now."
+                                    },
+                                    color = Color.LightGray,
+                                    fontSize = 16.sp
+                                )
+                                Spacer(modifier = Modifier.height(16.dp))
+                                Button(
+                                    onClick = { showRawWebView = true },
+                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF10B981))
+                                ) {
+                                    Text("Open Page View", color = Color.White)
+                                }
+                            }
+                        }
+                    }
+                    else -> {
+                        LazyColumn(
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.fillMaxSize()
+                        ) {
+                            items(filteredLinks) { link ->
+                                var isFocused by remember { mutableStateOf(false) }
+
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(if (isFocused) Color(0xFF1E2B2A) else Color(0xFF161B26))
+                                        .border(
+                                            BorderStroke(
+                                                width = if (isFocused) 2.dp else 1.dp,
+                                                color = if (isFocused) Color(0xFF10B981) else Color(0xFF232A3B)
+                                            ),
+                                            shape = RoundedCornerShape(10.dp)
+                                        )
+                                        .onFocusChanged { isFocused = it.isFocused }
+                                        .focusable()
+                                        .clickable {
+                                            lastCapturedUrl = null
+                                            if (isOnHome) {
+                                                selectedMatchTitle = link.title
+                                            }
+                                            searchQuery = ""
+                                            scrapedLinks = emptyList()
+                                            isLoadingPage = true
+                                            currentPageUrl = link.url
+                                        }
+                                        .padding(horizontal = 18.dp, vertical = 14.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = link.title,
+                                            color = Color.White,
+                                            fontSize = 16.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Spacer(modifier = Modifier.height(3.dp))
+                                        Text(
+                                            text = link.category,
+                                            color = Color(0xFF6EE7B7),
+                                            fontSize = 12.sp
+                                        )
+                                    }
+
+                                    Spacer(modifier = Modifier.width(12.dp))
+
+                                    Text(
+                                        text = if (isOnHome) "STREAMS ›" else "WATCH ▸",
+                                        color = Color(0xFF10B981),
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 13.sp
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
-        )
+        } else {
+            // Optional fallback Page View with pop-ups blocked
+            Button(
+                onClick = { showRawWebView = false },
+                colors = ButtonDefaults.buttonColors(containerColor = Color(0xCC1F2937)),
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(16.dp)
+            ) {
+                Text("Back to Clean List", color = Color.White)
+            }
+        }
     }
 }
 
@@ -1460,13 +1742,22 @@ fun InteractiveStreamSniffer(
                         javaScriptEnabled = true
                         domStorageEnabled = true
                         databaseEnabled = true
+                        setSupportMultipleWindows(false)
+                        javaScriptCanOpenWindowsAutomatically = false
                         mediaPlaybackRequiresUserGesture = false
                         mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
                         userAgentString =
                             "Mozilla/5.0 (Linux; Android 14; Android TV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
                     }
 
-                    webChromeClient = WebChromeClient()
+                    webChromeClient = object : WebChromeClient() {
+                        override fun onCreateWindow(
+                            view: WebView?,
+                            isDialog: Boolean,
+                            isUserGesture: Boolean,
+                            resultMsg: android.os.Message?
+                        ): Boolean = false
+                    }
 
                     webViewClient = object : WebViewClient() {
                         override fun shouldOverrideUrlLoading(
