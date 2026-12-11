@@ -51,6 +51,9 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 
+private const val SPORTS_BASE_URL = "https://ppv.st/"
+private const val SPORTS_DOMAIN = "ppv.st"
+
 enum class AppSection {
     LAUNCHER,
     TV_FILM,
@@ -264,7 +267,7 @@ fun SportsPortalScreen(
     onBackToLauncher: () -> Unit
 ) {
     var activeSportStream by remember { mutableStateOf<ResolvedStream?>(null) }
-    var currentPageUrl by remember { mutableStateOf("https://strmcrnr.st/") }
+    var currentPageUrl by remember { mutableStateOf(SPORTS_BASE_URL) }
     var selectedMatchTitle by remember { mutableStateOf<String?>(null) }
     var scrapedLinks by remember { mutableStateOf<List<SportEventLink>>(emptyList()) }
     var isLoadingPage by remember { mutableStateOf(true) }
@@ -274,7 +277,7 @@ fun SportsPortalScreen(
     var lastCapturedUrl by remember { mutableStateOf<String?>(null) }
     var statusText by remember { mutableStateOf("Loading live matches...") }
 
-    val isOnHome = currentPageUrl.trimEnd('/') == "https://strmcrnr.st"
+    val isOnHome = currentPageUrl.trimEnd('/') == SPORTS_BASE_URL.trimEnd('/')
 
     // 1. Fullscreen Native ExoPlayer when stream resolves
     val currentStream = activeSportStream
@@ -298,8 +301,8 @@ fun SportsPortalScreen(
                 scrapedLinks = emptyList()
                 isLoadingPage = true
                 statusText = "Returning to match list..."
-                currentPageUrl = "https://strmcrnr.st/"
-                webViewRef?.loadUrl("https://strmcrnr.st/")
+                currentPageUrl = SPORTS_BASE_URL
+                webViewRef?.loadUrl(SPORTS_BASE_URL)
             }
             else -> onBackToLauncher()
         }
@@ -341,7 +344,6 @@ fun SportsPortalScreen(
                                 javaScriptEnabled = true
                                 domStorageEnabled = true
                                 databaseEnabled = true
-                                // Completely block all window.open / target="_blank" pop-ups
                                 setSupportMultipleWindows(false)
                                 javaScriptCanOpenWindowsAutomatically = false
                                 mediaPlaybackRequiresUserGesture = false
@@ -382,7 +384,6 @@ fun SportsPortalScreen(
                             )
 
                             webChromeClient = object : WebChromeClient() {
-                                // Reject any attempt to open a new pop-up window
                                 override fun onCreateWindow(
                                     view: WebView?,
                                     isDialog: Boolean,
@@ -398,8 +399,7 @@ fun SportsPortalScreen(
                                 ): Boolean {
                                     val nextUrl = request?.url?.toString() ?: return true
                                     val lower = nextUrl.lowercase()
-                                    // Allow strmcrnr.st navigation, block external ad redirects
-                                    val isInternal = lower.contains("strmcrnr.st")
+                                    val isInternal = lower.contains(SPORTS_DOMAIN)
                                     if (isInternal) {
                                         post {
                                             isLoadingPage = true
@@ -412,10 +412,8 @@ fun SportsPortalScreen(
 
                                 override fun onPageFinished(view: WebView?, url: String?) {
                                     super.onPageFinished(view, url)
-                                    // Scrape clean match/stream links & auto-click any unmuted/play button on match pages
                                     val scrapeAndCleanJs = """
                                         (function() {
-                                            // Remove floating ad overlays/iframes
                                             document.querySelectorAll('ins, .adsbygoogle, [id*="ad-"], [class*="popup"], [class*="overlay-ad"]').forEach(function(el) {
                                                 el.remove();
                                             });
@@ -425,11 +423,11 @@ fun SportsPortalScreen(
                                             links.forEach(function(a) {
                                                 var href = a.href || '';
                                                 var text = (a.innerText || a.textContent || '').replace(/\s+/g, ' ').trim();
-                                                if (!href.includes('strmcrnr.st')) return;
-                                                if (href.endsWith('strmcrnr.st/') || href.endsWith('strmcrnr.st')) return;
+                                                if (!href.includes('$SPORTS_DOMAIN')) return;
+                                                if (href.endsWith('$SPORTS_DOMAIN/') || href.endsWith('$SPORTS_DOMAIN')) return;
                                                 if (text.length < 2 || text.length > 120) return;
                                                 var lowerText = text.toLowerCase();
-                                                if (lowerText === 'home' || lowerText === 'discord' || lowerText === 'telegram' || lowerText === 'privacy' || lowerText === 'dmca') return;
+                                                if (lowerText === 'home' || lowerText === 'discord' || lowerText === 'telegram' || lowerText === 'privacy' || lowerText === 'dmca' || lowerText === 'contact') return;
 
                                                 var parent = a.closest('div, li, tr, section');
                                                 var cat = 'Match / Stream';
@@ -446,7 +444,6 @@ fun SportsPortalScreen(
                                                 window.SportsBridge.onLinksScraped(JSON.stringify(results));
                                             }
 
-                                            // Trigger play buttons automatically when inside a stream page
                                             setTimeout(function() {
                                                 var btns = document.querySelectorAll('button, .play-btn, .vjs-big-play-button');
                                                 btns.forEach(function(b) {
@@ -468,7 +465,6 @@ fun SportsPortalScreen(
                                     val url = request?.url?.toString() ?: return null
                                     val lower = url.lowercase()
 
-                                    // Block ad scripts, trackers, and pop-under networks
                                     val isAd = lower.contains("google-analytics") ||
                                         lower.contains("doubleclick") ||
                                         lower.contains("googlesyndication") ||
@@ -543,7 +539,6 @@ fun SportsPortalScreen(
                     .background(Color(0xFF0D0F14))
                     .padding(horizontal = 32.dp, vertical = 20.dp)
             ) {
-                // Header + Search Bar
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -557,7 +552,7 @@ fun SportsPortalScreen(
                                     selectedMatchTitle = null
                                     scrapedLinks = emptyList()
                                     isLoadingPage = true
-                                    currentPageUrl = "https://strmcrnr.st/"
+                                    currentPageUrl = SPORTS_BASE_URL
                                 } else {
                                     onBackToLauncher()
                                 }
@@ -739,7 +734,6 @@ fun SportsPortalScreen(
                 }
             }
         } else {
-            // Optional fallback Page View with pop-ups blocked
             Button(
                 onClick = { showRawWebView = false },
                 colors = ButtonDefaults.buttonColors(containerColor = Color(0xCC1F2937)),
