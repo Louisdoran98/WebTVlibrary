@@ -28,6 +28,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultHttpDataSource
@@ -43,6 +44,7 @@ fun VideoPlayerScreen(
     stream: ResolvedStream,
     nextEpisodeLabel: String? = null,
     onNextEpisode: (() -> Unit)? = null,
+    onPlaybackError: (() -> Unit)? = null,
     onProgressUpdate: (positionMs: Long, durationMs: Long) -> Unit,
     onBack: () -> Unit
 ) {
@@ -50,7 +52,7 @@ fun VideoPlayerScreen(
     var isBuffering by remember { mutableStateOf(true) }
     var controlsVisible by remember { mutableStateOf(true) }
 
-    // Keep screen awake & enable immersive fullscreen on mobile while playing
+    // Keep screen awake & enable immersive fullscreen while playing
     DisposableEffect(context) {
         val activity = context as? Activity
         val window = activity?.window
@@ -74,7 +76,7 @@ fun VideoPlayerScreen(
         }
 
         val httpFactory = DefaultHttpDataSource.Factory()
-            .setUserAgent("Mozilla/5.0 (Linux; Android 14; Android TV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+            .setUserAgent("Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36")
             .setDefaultRequestProperties(headers)
             .setConnectTimeoutMs(10_000)
             .setReadTimeoutMs(10_000)
@@ -82,10 +84,10 @@ fun VideoPlayerScreen(
 
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
-                15_000, // minBufferMs
-                50_000, // maxBufferMs
-                1_000,  // bufferForPlaybackMs
-                2_000   // bufferForPlaybackAfterRebufferMs
+                15_000,
+                50_000,
+                1_000,
+                2_000
             )
             .build()
 
@@ -98,6 +100,10 @@ fun VideoPlayerScreen(
                     override fun onPlaybackStateChanged(playbackState: Int) {
                         isBuffering = playbackState == Player.STATE_BUFFERING
                     }
+
+                    override fun onPlayerError(error: PlaybackException) {
+                        onPlaybackError?.invoke()
+                    }
                 })
                 setMediaItem(MediaItem.fromUri(stream.streamUrl))
                 prepare()
@@ -106,6 +112,16 @@ fun VideoPlayerScreen(
                 }
                 playWhenReady = true
             }
+    }
+
+    // If stream stays stuck buffering for > 12 seconds on a live sports stream, trigger fallback
+    LaunchedEffect(stream, isBuffering) {
+        if (isBuffering && onPlaybackError != null) {
+            delay(12_000)
+            if (isBuffering) {
+                onPlaybackError()
+            }
+        }
     }
 
     LaunchedEffect(exoPlayer) {
@@ -158,7 +174,6 @@ fun VideoPlayerScreen(
             modifier = Modifier.fillMaxSize()
         )
 
-        // Top-right "Next Episode" button when watching a TV series
         if (onNextEpisode != null && nextEpisodeLabel != null) {
             AnimatedVisibility(
                 visible = controlsVisible || isBuffering,
