@@ -5,6 +5,7 @@ import android.content.Intent
 import android.net.Uri
 import android.view.TextureView
 import android.view.WindowManager
+import android.webkit.CookieManager
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
@@ -33,6 +34,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
@@ -81,6 +83,10 @@ fun VideoPlayerScreen(
         if (stream.origin.isNotEmpty()) {
             headers["Origin"] = stream.origin
         }
+        val cookies = CookieManager.getInstance().getCookie(stream.streamUrl)
+        if (!cookies.isNullOrEmpty()) {
+            headers["Cookie"] = cookies
+        }
 
         val httpFactory = DefaultHttpDataSource.Factory()
             .setUserAgent("Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36")
@@ -98,6 +104,12 @@ fun VideoPlayerScreen(
             )
             .build()
 
+        val mediaItemBuilder = MediaItem.Builder()
+            .setUri(stream.streamUrl)
+        if (!stream.streamUrl.lowercase().contains(".mp4")) {
+            mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
+        }
+
         ExoPlayer.Builder(context)
             .setMediaSourceFactory(DefaultMediaSourceFactory(httpFactory))
             .setLoadControl(loadControl)
@@ -113,10 +125,10 @@ fun VideoPlayerScreen(
                     }
 
                     override fun onPlayerError(error: PlaybackException) {
-                        onPlaybackError?.invoke(error.message ?: "Stream playback error")
+                        onPlaybackError?.invoke(error.message ?: "Source error")
                     }
                 })
-                setMediaItem(MediaItem.fromUri(stream.streamUrl))
+                setMediaItem(mediaItemBuilder.build())
                 prepare()
                 if (stream.startPositionMs > 0L) {
                     seekTo(stream.startPositionMs)

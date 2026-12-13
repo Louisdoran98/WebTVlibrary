@@ -1,9 +1,14 @@
 package com.example.webtvlibrary
 
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.content.Context
 import android.graphics.Bitmap
 import android.os.Bundle
+import android.os.SystemClock
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.WindowManager
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -13,6 +18,9 @@ import android.webkit.WebViewClient
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -38,6 +46,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import coil.compose.AsyncImage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -277,6 +288,7 @@ fun SportsPortalScreen(
     var errorMsg by remember { mutableStateOf<String?>(null) }
     var resolvingEvent by remember { mutableStateOf<SportStreamItem?>(null) }
     var activeSportStream by remember { mutableStateOf<ResolvedStream?>(null) }
+    var fallbackWebEvent by remember { mutableStateOf<SportStreamItem?>(null) }
     var playerErrorMsg by remember { mutableStateOf<String?>(null) }
     var reloadTrigger by remember { mutableIntStateOf(0) }
 
@@ -296,12 +308,16 @@ fun SportsPortalScreen(
     // 1. Play resolved sports stream inside the native VideoPlayerScreen (ExoPlayer)
     val currentStream = activeSportStream
     if (currentStream != null) {
+        val currentEventSnapshot = resolvingEvent
         VideoPlayerScreen(
             stream = currentStream,
-            onPlaybackError = { err ->
-                playerErrorMsg = "Stream failed to play ($err). Try another link or use External Player."
+            onPlaybackError = {
                 activeSportStream = null
-                resolvingEvent = null
+                if (currentEventSnapshot != null) {
+                    fallbackWebEvent = currentEventSnapshot
+                } else {
+                    playerErrorMsg = "Source error on stream. Try another link."
+                }
             },
             onProgressUpdate = { _, _ -> },
             onBack = {
@@ -312,7 +328,20 @@ fun SportsPortalScreen(
         return
     }
 
-    // 2. Extract the direct stream URL for the selected match and hand off to VideoPlayerScreen
+    // 2. Automatic WebView player fallback if ExoPlayer encounters a WASM/token-locked source error
+    val webEvent = fallbackWebEvent
+    if (webEvent != null) {
+        SportWebFallbackPlayer(
+            event = webEvent,
+            onBack = {
+                fallbackWebEvent = null
+                resolvingEvent = null
+            }
+        )
+        return
+    }
+
+    // 3. Extract the direct stream URL for the selected match and hand off to VideoPlayerScreen
     val targetEvent = resolvingEvent
     if (targetEvent != null) {
         BackHandler { resolvingEvent = null }
@@ -320,7 +349,7 @@ fun SportsPortalScreen(
         SportStreamExtractorOverlay(
             event = targetEvent,
             onStreamResolved = { stream ->
-                resolvingEvent = null
+                // Keep resolvingEvent populated so onPlaybackError can fall back to SportWebFallbackPlayer
                 activeSportStream = stream
             },
             onCancel = { resolvingEvent = null }
@@ -607,7 +636,6 @@ fun SportStreamExtractorOverlay(
         }
     }
 
-    // Fallback to watchUrl if iframeUrl doesn't emit a stream within 10s
     LaunchedEffect(event) {
         delay(10_000)
         if (!captured && event.iframeUrl.isNotEmpty() && event.watchUrl.isNotEmpty()) {
@@ -622,7 +650,6 @@ fun SportStreamExtractorOverlay(
             .background(Color(0xFF0D0F14)),
         contentAlignment = Alignment.Center
     ) {
-        // Hidden WebView sniffer that captures the .m3u8/.mp4 URL and immediately passes it to ExoPlayer
         key(targetUrl) {
             Box(
                 modifier = Modifier
@@ -734,7 +761,6 @@ fun SportStreamExtractorOverlay(
 
                                         post {
                                             stopLoading()
-                                            destroy()
                                             onStreamResolved(
                                                 ResolvedStream(
                                                     streamUrl = url,
@@ -784,6 +810,203 @@ fun SportStreamExtractorOverlay(
                 border = BorderStroke(1.dp, Color(0xFF374151))
             ) {
                 Text("Cancel", color = Color.LightGray)
+            }
+        }
+    }
+}
+
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+fun SportWebFallbackPlayer(
+    event: SportStreamItem,
+    onBack: () -> Unit
+) {
+    val context = LocalContext.current
+    var controlsVisible by remember { mutableStateOf(true) }
+    var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var reloadNonce by remember { mutableIntStateOf(0) }
+
+    val targetUrl = remember(event) { event.iframeUrl.ifEmpty { event.watchUrl } }
+
+    DisposableEffect(context) {
+        val activity = context as? Activity
+        val window = activity?.window
+        window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        val insetsController = window?.let { WindowCompat.getInsetsController(it, it.decorView) }
+        insetsController?.apply {
+            systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            hide(WindowInsetsCompat.Type.systemBars())
+        }
+        onDispose {
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            insetsController?.show(WindowInsetsCompat.Type.systemBars())
+        }
+    }
+
+    LaunchedEffect(controlsVisible) {
+        if (controlsVisible) {
+            delay(4_000)
+            controlsVisible = false
+        }
+    }
+
+    BackHandler { onBack() }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black)
+    ) {
+        key(targetUrl, reloadNonce) {
+            AndroidView(
+                modifier = Modifier.fillMaxSize(),
+                factory = { ctx ->
+                    object : WebView(ctx) {
+                        override fun onTouchEvent(ev: MotionEvent?): Boolean {
+                            if (ev?.action == MotionEvent.ACTION_UP) {
+                                controlsVisible = !controlsVisible
+                            }
+                            return super.onTouchEvent(ev)
+                        }
+
+                        override fun dispatchKeyEvent(keyEvent: KeyEvent?): Boolean {
+                            if (keyEvent != null && keyEvent.action == KeyEvent.ACTION_UP) {
+                                if (keyEvent.keyCode == KeyEvent.KEYCODE_DPAD_UP ||
+                                    keyEvent.keyCode == KeyEvent.KEYCODE_MENU
+                                ) {
+                                    controlsVisible = !controlsVisible
+                                    return true
+                                }
+                                if (keyEvent.keyCode == KeyEvent.KEYCODE_DPAD_CENTER ||
+                                    keyEvent.keyCode == KeyEvent.KEYCODE_ENTER
+                                ) {
+                                    val cx = width / 2f
+                                    val cy = height / 2f
+                                    val downTime = SystemClock.uptimeMillis()
+                                    val down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, cx, cy, 0)
+                                    val up = MotionEvent.obtain(downTime, downTime + 40, MotionEvent.ACTION_UP, cx, cy, 0)
+                                    dispatchTouchEvent(down)
+                                    dispatchTouchEvent(up)
+                                    down.recycle()
+                                    up.recycle()
+                                    return true
+                                }
+                            }
+                            return super.dispatchKeyEvent(keyEvent)
+                        }
+                    }.apply {
+                        webViewRef = this
+                        setLayerType(android.view.View.LAYER_TYPE_HARDWARE, null)
+                        setBackgroundColor(android.graphics.Color.BLACK)
+                        keepScreenOn = true
+                        isFocusable = true
+                        isFocusableInTouchMode = true
+                        requestFocus()
+
+                        settings.apply {
+                            javaScriptEnabled = true
+                            domStorageEnabled = true
+                            databaseEnabled = true
+                            setSupportMultipleWindows(false)
+                            javaScriptCanOpenWindowsAutomatically = false
+                            mediaPlaybackRequiresUserGesture = false
+                            mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                            userAgentString =
+                                "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
+                        }
+
+                        webChromeClient = WebChromeClient()
+                        webViewClient = object : WebViewClient() {
+                            override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                                super.onPageStarted(view, url, favicon)
+                                view?.evaluateJavascript(
+                                    """
+                                    try {
+                                        Object.defineProperty(window, 'frameElement', { get: function() { return null; } });
+                                    } catch(e) {}
+                                    """.trimIndent(),
+                                    null
+                                )
+                            }
+
+                            override fun onPageFinished(view: WebView?, url: String?) {
+                                super.onPageFinished(view, url)
+                                view?.evaluateJavascript(
+                                    """
+                                    (function() {
+                                        var s = document.createElement('style');
+                                        s.innerHTML = 'header, nav, footer, .navbar, .chat, #chat, .sidebar, .ads, ins, [class*="login"], [class*="register"] { display: none !important; } body, html { background: #000 !important; margin: 0 !important; padding: 0 !important; }';
+                                        document.head.appendChild(s);
+                                        document.querySelectorAll('iframe[sandbox]').forEach(function(ifr) {
+                                            ifr.removeAttribute('sandbox');
+                                            ifr.src = ifr.src;
+                                        });
+                                        document.querySelectorAll('video').forEach(function(v) {
+                                            v.setAttribute('controls', 'true');
+                                            v.muted = false;
+                                            v.play().catch(function(){});
+                                        });
+                                    })();
+                                    """.trimIndent(),
+                                    null
+                                )
+                            }
+                        }
+                        loadUrl(targetUrl, mapOf("Referer" to "https://ppv.st/"))
+                    }
+                }
+            )
+        }
+
+        AnimatedVisibility(
+            visible = controlsVisible,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .fillMaxWidth()
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Color(0xB3000000))
+                    .padding(horizontal = 20.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                    OutlinedButton(
+                        onClick = onBack,
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, Color(0xFF4B5563)),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = Color(0xCC111827),
+                            contentColor = Color.White
+                        )
+                    ) {
+                        Text("‹ Back", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Text(
+                        text = "${event.title} (Web Player)",
+                        color = Color.White,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1
+                    )
+                }
+
+                OutlinedButton(
+                    onClick = { reloadNonce++ },
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(1.dp, Color(0xFF10B981)),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = Color(0xCC111827),
+                        contentColor = Color.White
+                    )
+                ) {
+                    Text("Reload", fontSize = 12.sp)
+                }
             }
         }
     }
