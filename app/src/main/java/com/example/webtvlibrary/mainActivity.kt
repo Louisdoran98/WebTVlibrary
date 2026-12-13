@@ -64,9 +64,9 @@ import java.io.ByteArrayInputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
+
+private const val SPORTS_BASE_URL = "https://reedstreams.pk/"
+private const val SPORTS_DOMAIN = "reedstreams.pk"
 
 enum class AppSection {
     LAUNCHER,
@@ -123,10 +123,10 @@ data class SportStreamItem(
     val title: String,
     val category: String,
     val watchUrl: String,
-    val iframeUrl: String,
-    val posterUrl: String,
-    val isLive: Boolean,
-    val timeLabel: String
+    val iframeUrl: String = "",
+    val posterUrl: String = "",
+    val isLive: Boolean = true,
+    val timeLabel: String = ""
 )
 
 class MainActivity : ComponentActivity() {
@@ -292,35 +292,37 @@ fun SportsPortalScreen(
 
     var serverCandidates by remember { mutableStateOf<List<SportStreamItem>>(emptyList()) }
     var activeServerIdx by remember { mutableIntStateOf(0) }
+    var serverTabOffset by remember { mutableIntStateOf(0) }
     var isExtracting by remember { mutableStateOf(false) }
     var activeSportStream by remember { mutableStateOf<ResolvedStream?>(null) }
     var fallbackWebEvent by remember { mutableStateOf<SportStreamItem?>(null) }
     var reloadTrigger by remember { mutableIntStateOf(0) }
 
-    LaunchedEffect(reloadTrigger) {
-        isLoading = true
-        errorMsg = null
-        val fetched = withContext(Dispatchers.IO) {
-            fetchPpvStreamsApi()
+    // Timeout safety if reedstreams.pk takes > 12s without returning links
+    LaunchedEffect(reloadTrigger, isLoading) {
+        if (isLoading) {
+            delay(12_000)
+            if (isLoading && allStreams.isEmpty()) {
+                errorMsg = "Could not load sports matches from reedstreams.pk. Check internet/DNS or tap Retry."
+                isLoading = false
+            }
         }
-        allStreams = fetched
-        if (fetched.isEmpty()) {
-            errorMsg = "Could not load sports streams from ppv.st. Check internet/DNS or tap Retry."
-        }
-        isLoading = false
     }
 
     val currentEvent = serverCandidates.getOrNull(activeServerIdx)
     val serverLabel = if (serverCandidates.size > 1) {
         "Switch Server (${activeServerIdx + 1}/${serverCandidates.size})"
     } else {
-        "Switch Server"
+        "Switch Server (${serverTabOffset + 1})"
     }
 
     fun switchToNextSportServer() {
-        if (serverCandidates.isEmpty()) return
-        val nextIdx = (activeServerIdx + 1) % serverCandidates.size
-        activeServerIdx = nextIdx
+        if (serverCandidates.size > 1) {
+            activeServerIdx = (activeServerIdx + 1) % serverCandidates.size
+            serverTabOffset = 0
+        } else {
+            serverTabOffset += 1
+        }
         activeSportStream = null
         fallbackWebEvent = null
         isExtracting = true
@@ -344,12 +346,13 @@ fun SportsPortalScreen(
                 activeSportStream = null
                 isExtracting = false
                 serverCandidates = emptyList()
+                serverTabOffset = 0
             }
         )
         return
     }
 
-    // 2. Last-Resort WebView Player (if stream uses binary MSE/WASM with no standalone URL)
+    // 2. Clean WebView Fallback Player (if stream uses binary MSE/WASM with no standalone URL)
     val webEvent = fallbackWebEvent
     if (webEvent != null) {
         SportWebFallbackPlayer(
@@ -360,6 +363,7 @@ fun SportsPortalScreen(
                 fallbackWebEvent = null
                 isExtracting = false
                 serverCandidates = emptyList()
+                serverTabOffset = 0
             }
         )
         return
@@ -370,10 +374,12 @@ fun SportsPortalScreen(
         BackHandler {
             isExtracting = false
             serverCandidates = emptyList()
+            serverTabOffset = 0
         }
 
         SportStreamExtractorOverlay(
             event = currentEvent,
+            serverTabOffset = serverTabOffset,
             serverLabel = serverLabel,
             onSwitchServer = { switchToNextSportServer() },
             onStreamResolved = { stream ->
@@ -387,6 +393,7 @@ fun SportsPortalScreen(
             onCancel = {
                 isExtracting = false
                 serverCandidates = emptyList()
+                serverTabOffset = 0
             }
         )
         return
@@ -409,233 +416,264 @@ fun SportsPortalScreen(
         }
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color(0xFF0D0F14))
-            .padding(horizontal = 32.dp, vertical = 20.dp)
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                OutlinedButton(
-                    onClick = onBackToLauncher,
-                    border = BorderStroke(1.dp, Color(0xFF374151)),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
-                ) {
-                    Text("‹ Categories", color = Color.White, fontSize = 13.sp)
-                }
-                Spacer(modifier = Modifier.width(14.dp))
-                Column {
-                    Text(
-                        text = "Live Sports",
-                        color = Color.White,
-                        fontSize = 24.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Text(
-                        text = "Select a sport below, then click any match to play in built-in player",
-                        color = Color(0xFF6EE7B7),
-                        fontSize = 12.sp
-                    )
-                }
-            }
-
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+    Box(modifier = Modifier.fillMaxSize()) {
+        // Hidden pop-up-blocked scraper that loads https://reedstreams.pk/ and pushes matches into Compose
+        key(reloadTrigger) {
+            Box(
+                modifier = Modifier
+                    .size(1.dp)
+                    .alpha(0.01f)
             ) {
-                OutlinedTextField(
-                    value = searchQuery,
-                    onValueChange = { searchQuery = it },
-                    placeholder = { Text("Search team or event...", color = Color.Gray) },
-                    singleLine = true,
-                    modifier = Modifier.width(250.dp),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedTextColor = Color.White,
-                        unfocusedTextColor = Color.White,
-                        focusedBorderColor = Color(0xFF10B981),
-                        unfocusedBorderColor = Color.DarkGray
-                    )
+                ReedStreamsDirectoryScraper(
+                    onMatchesLoaded = { scraped ->
+                        if (scraped.isNotEmpty()) {
+                            allStreams = scraped
+                            errorMsg = null
+                            isLoading = false
+                        }
+                    }
                 )
-
-                OutlinedButton(
-                    onClick = { reloadTrigger++ },
-                    border = BorderStroke(1.dp, Color(0xFF10B981))
-                ) {
-                    Text("Refresh", color = Color.White, fontSize = 13.sp)
-                }
             }
         }
 
-        Spacer(modifier = Modifier.height(16.dp))
-
-        if (categories.size > 1) {
-            LazyRow(
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                modifier = Modifier.fillMaxWidth()
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color(0xFF0D0F14))
+                .padding(horizontal = 32.dp, vertical = 20.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                items(categories) { cat ->
-                    val isSelected = cat == selectedCategory
-                    FilterChip(
-                        selected = isSelected,
-                        onClick = { selectedCategory = cat },
-                        label = {
-                            Text(
-                                text = cat,
-                                color = Color.White,
-                                fontSize = 14.sp,
-                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
-                            )
-                        },
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = Color(0xFF10B981),
-                            containerColor = Color(0xFF1C202B)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedButton(
+                        onClick = onBackToLauncher,
+                        border = BorderStroke(1.dp, Color(0xFF374151)),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                    ) {
+                        Text("‹ Categories", color = Color.White, fontSize = 13.sp)
+                    }
+                    Spacer(modifier = Modifier.width(14.dp))
+                    Column {
+                        Text(
+                            text = "Live Sports",
+                            color = Color.White,
+                            fontSize = 24.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "Select a sport below, then click any match to watch",
+                            color = Color(0xFF6EE7B7),
+                            fontSize = 12.sp
+                        )
+                    }
+                }
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        placeholder = { Text("Search team or event...", color = Color.Gray) },
+                        singleLine = true,
+                        modifier = Modifier.width(250.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedTextColor = Color.White,
+                            unfocusedTextColor = Color.White,
+                            focusedBorderColor = Color(0xFF10B981),
+                            unfocusedBorderColor = Color.DarkGray
                         )
                     )
-                }
-            }
-            Spacer(modifier = Modifier.height(16.dp))
-        }
 
-        when {
-            isLoading -> {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        CircularProgressIndicator(color = Color(0xFF10B981))
-                        Spacer(modifier = Modifier.height(12.dp))
-                        Text("Loading live sports schedule...", color = Color.White, fontSize = 16.sp)
+                    OutlinedButton(
+                        onClick = {
+                            allStreams = emptyList()
+                            isLoading = true
+                            errorMsg = null
+                            reloadTrigger++
+                        },
+                        border = BorderStroke(1.dp, Color(0xFF10B981))
+                    ) {
+                        Text("Refresh", color = Color.White, fontSize = 13.sp)
                     }
                 }
             }
-            errorMsg != null -> {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        modifier = Modifier.widthIn(max = 520.dp)
-                    ) {
-                        Text(
-                            text = errorMsg ?: "Unable to load sports",
-                            color = Color(0xFFF87171),
-                            fontSize = 16.sp
+
+            Spacer(modifier = Modifier.height(16.dp))
+
+            if (categories.size > 1) {
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    items(categories) { cat ->
+                        val isSelected = cat == selectedCategory
+                        FilterChip(
+                            selected = isSelected,
+                            onClick = { selectedCategory = cat },
+                            label = {
+                                Text(
+                                    text = cat,
+                                    color = Color.White,
+                                    fontSize = 14.sp,
+                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
+                                )
+                            },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = Color(0xFF10B981),
+                                containerColor = Color(0xFF1C202B)
+                            )
                         )
-                        Spacer(modifier = Modifier.height(16.dp))
-                        Button(
-                            onClick = { reloadTrigger++ },
-                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF10B981))
-                        ) {
-                            Text("Retry", color = Color.White)
+                    }
+                }
+                Spacer(modifier = Modifier.height(16.dp))
+            }
+
+            when {
+                isLoading -> {
+                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            CircularProgressIndicator(color = Color(0xFF10B981))
+                            Spacer(modifier = Modifier.height(12.dp))
+                            Text("Loading live sports schedule from reedstreams.pk...", color = Color.White, fontSize = 16.sp)
                         }
                     }
                 }
-            }
-            filteredStreams.isEmpty() -> {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Text(
-                        text = "No matches found in \"$selectedCategory\".",
-                        color = Color.LightGray,
-                        fontSize = 16.sp
-                    )
-                }
-            }
-            else -> {
-                LazyColumn(
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                    modifier = Modifier.fillMaxSize()
-                ) {
-                    items(filteredStreams, key = { it.id }) { event ->
-                        var isFocused by remember { mutableStateOf(false) }
-
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(if (isFocused) Color(0xFF1E2D2B) else Color(0xFF161B26))
-                                .border(
-                                    BorderStroke(
-                                        width = if (isFocused) 3.dp else 1.dp,
-                                        color = if (isFocused) Color(0xFF10B981) else Color(0xFF232A3B)
-                                    ),
-                                    shape = RoundedCornerShape(12.dp)
-                                )
-                                .onFocusChanged { isFocused = it.isFocused }
-                                .focusable()
-                                .clickable {
-                                    val candidates = buildSportServerCandidates(event, allStreams)
-                                    serverCandidates = candidates
-                                    activeServerIdx = 0
-                                    isExtracting = true
-                                }
-                                .padding(14.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
+                errorMsg != null -> {
+                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            modifier = Modifier.widthIn(max = 520.dp)
                         ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.weight(1f)
+                            Text(
+                                text = errorMsg ?: "Unable to load sports",
+                                color = Color(0xFFF87171),
+                                fontSize = 16.sp
+                            )
+                            Spacer(modifier = Modifier.height(16.dp))
+                            Button(
+                                onClick = {
+                                    isLoading = true
+                                    errorMsg = null
+                                    reloadTrigger++
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF10B981))
                             ) {
-                                if (event.posterUrl.isNotEmpty()) {
-                                    AsyncImage(
-                                        model = event.posterUrl,
-                                        contentDescription = event.title,
-                                        contentScale = ContentScale.Crop,
-                                        modifier = Modifier
-                                            .width(96.dp)
-                                            .height(58.dp)
-                                            .clip(RoundedCornerShape(8.dp))
-                                            .background(Color(0xFF0D0F14))
-                                    )
-                                    Spacer(modifier = Modifier.width(14.dp))
-                                }
-
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Text(
-                                            text = event.category.uppercase(),
-                                            color = Color(0xFF6EE7B7),
-                                            fontSize = 11.sp,
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                        if (event.timeLabel.isNotEmpty()) {
-                                            Text(
-                                                text = "  •  ${event.timeLabel}",
-                                                color = if (event.isLive) Color(0xFFF87171) else Color.Gray,
-                                                fontSize = 11.sp,
-                                                fontWeight = if (event.isLive) FontWeight.Bold else FontWeight.Normal
-                                            )
-                                        }
-                                    }
-                                    Spacer(modifier = Modifier.height(4.dp))
-                                    Text(
-                                        text = event.title,
-                                        color = Color.White,
-                                        fontSize = 17.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
+                                Text("Retry", color = Color.White)
                             }
+                        }
+                    }
+                }
+                filteredStreams.isEmpty() -> {
+                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Text(
+                            text = "No matches found in \"$selectedCategory\".",
+                            color = Color.LightGray,
+                            fontSize = 16.sp
+                        )
+                    }
+                }
+                else -> {
+                    LazyColumn(
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier.fillMaxSize()
+                    ) {
+                        items(filteredStreams, key = { it.id }) { event ->
+                            var isFocused by remember { mutableStateOf(false) }
 
-                            Spacer(modifier = Modifier.width(16.dp))
-
-                            Box(
+                            Row(
                                 modifier = Modifier
-                                    .background(
-                                        color = if (isFocused) Color(0xFF10B981) else Color(0xFF1F2937),
-                                        shape = RoundedCornerShape(8.dp)
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(if (isFocused) Color(0xFF1E2D2B) else Color(0xFF161B26))
+                                    .border(
+                                        BorderStroke(
+                                            width = if (isFocused) 3.dp else 1.dp,
+                                            color = if (isFocused) Color(0xFF10B981) else Color(0xFF232A3B)
+                                        ),
+                                        shape = RoundedCornerShape(12.dp)
                                     )
-                                    .padding(horizontal = 14.dp, vertical = 8.dp)
+                                    .onFocusChanged { isFocused = it.isFocused }
+                                    .focusable()
+                                    .clickable {
+                                        val candidates = buildSportServerCandidates(event, allStreams)
+                                        serverCandidates = candidates
+                                        activeServerIdx = 0
+                                        serverTabOffset = 0
+                                        isExtracting = true
+                                    }
+                                    .padding(14.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
                             ) {
-                                Text(
-                                    text = "WATCH ▸",
-                                    color = Color.White,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    if (event.posterUrl.isNotEmpty()) {
+                                        AsyncImage(
+                                            model = event.posterUrl,
+                                            contentDescription = event.title,
+                                            contentScale = ContentScale.Crop,
+                                            modifier = Modifier
+                                                .width(96.dp)
+                                                .height(58.dp)
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .background(Color(0xFF0D0F14))
+                                        )
+                                        Spacer(modifier = Modifier.width(14.dp))
+                                    }
+
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Text(
+                                                text = event.category.uppercase(),
+                                                color = Color(0xFF6EE7B7),
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                            if (event.timeLabel.isNotEmpty()) {
+                                                Text(
+                                                    text = "  •  ${event.timeLabel}",
+                                                    color = if (event.isLive) Color(0xFFF87171) else Color.Gray,
+                                                    fontSize = 11.sp,
+                                                    fontWeight = if (event.isLive) FontWeight.Bold else FontWeight.Normal
+                                                )
+                                            }
+                                        }
+                                        Spacer(modifier = Modifier.height(4.dp))
+                                        Text(
+                                            text = event.title,
+                                            color = Color.White,
+                                            fontSize = 17.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+
+                                Spacer(modifier = Modifier.width(16.dp))
+
+                                Box(
+                                    modifier = Modifier
+                                        .background(
+                                            color = if (isFocused) Color(0xFF10B981) else Color(0xFF1F2937),
+                                            shape = RoundedCornerShape(8.dp)
+                                        )
+                                        .padding(horizontal = 14.dp, vertical = 8.dp)
+                                ) {
+                                    Text(
+                                        text = "WATCH ▸",
+                                        color = Color.White,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
                             }
                         }
                     }
@@ -645,23 +683,190 @@ fun SportsPortalScreen(
     }
 }
 
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+fun ReedStreamsDirectoryScraper(
+    onMatchesLoaded: (List<SportStreamItem>) -> Unit
+) {
+    AndroidView(
+        modifier = Modifier.fillMaxSize(),
+        factory = { ctx ->
+            WebView(ctx).apply {
+                setBackgroundColor(android.graphics.Color.TRANSPARENT)
+                settings.apply {
+                    javaScriptEnabled = true
+                    domStorageEnabled = true
+                    databaseEnabled = true
+                    setSupportMultipleWindows(false)
+                    javaScriptCanOpenWindowsAutomatically = false
+                    mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                    userAgentString =
+                        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
+                }
+
+                addJavascriptInterface(
+                    object {
+                        @JavascriptInterface
+                        fun onMatchesJson(jsonStr: String) {
+                            post {
+                                try {
+                                    val arr = JSONArray(jsonStr)
+                                    val list = mutableListOf<SportStreamItem>()
+                                    val seenUrls = mutableSetOf<String>()
+                                    for (i in 0 until arr.length()) {
+                                        val o = arr.getJSONObject(i)
+                                        val title = o.optString("title", "").trim()
+                                        val url = o.optString("url", "").trim()
+                                        val cat = o.optString("category", "Live Sports").trim().ifEmpty { "Live Sports" }
+                                        val poster = o.optString("poster", "").trim()
+                                        val time = o.optString("time", "").trim()
+
+                                        if (title.length >= 2 && url.startsWith("http") && seenUrls.add(url)) {
+                                            list.add(
+                                                SportStreamItem(
+                                                    id = "reed_$i",
+                                                    title = title,
+                                                    category = cat,
+                                                    watchUrl = url,
+                                                    posterUrl = poster,
+                                                    isLive = time.contains("live", ignoreCase = true) || time.isEmpty(),
+                                                    timeLabel = time.ifEmpty { "LIVE" }
+                                                )
+                                            )
+                                        }
+                                    }
+                                    if (list.isNotEmpty()) {
+                                        onMatchesLoaded(list)
+                                    }
+                                } catch (_: Exception) {
+                                }
+                            }
+                        }
+                    },
+                    "ReedBridge"
+                )
+
+                webChromeClient = object : WebChromeClient() {
+                    override fun onCreateWindow(
+                        view: WebView?,
+                        isDialog: Boolean,
+                        isUserGesture: Boolean,
+                        resultMsg: android.os.Message?
+                    ): Boolean = false
+                }
+
+                webViewClient = object : WebViewClient() {
+                    override fun shouldOverrideUrlLoading(
+                        view: WebView?,
+                        request: WebResourceRequest?
+                    ): Boolean {
+                        val nextUrl = request?.url?.toString() ?: return true
+                        return !nextUrl.lowercase().contains(SPORTS_DOMAIN)
+                    }
+
+                    override fun onPageFinished(view: WebView?, url: String?) {
+                        super.onPageFinished(view, url)
+                        val scrapeJs = """
+                            (function() {
+                                function inferSport(text, rawCat) {
+                                    if (rawCat && rawCat.length > 1 && rawCat.length < 32) return rawCat;
+                                    var low = text.toLowerCase();
+                                    if (low.includes('darts') || low.includes('pdc') || low.includes('premier league darts') || low.includes('littler') || low.includes('humphries')) return 'Darts';
+                                    if (low.includes('ufc') || low.includes('mma') || low.includes('fight night')) return 'UFC / MMA';
+                                    if (low.includes('boxing') || low.includes('heavyweight')) return 'Boxing';
+                                    if (low.includes('nba') || low.includes('basketball') || low.includes('euroleague')) return 'Basketball';
+                                    if (low.includes('nfl') || low.includes('touchdown')) return 'NFL';
+                                    if (low.includes('f1') || low.includes('formula 1') || low.includes('grand prix') || low.includes('motogp')) return 'Motorsport';
+                                    if (low.includes('cricket') || low.includes('t20') || low.includes('ipl') || low.includes('odi')) return 'Cricket';
+                                    if (low.includes('tennis') || low.includes('atp') || low.includes('wta')) return 'Tennis';
+                                    if (low.includes('nhl') || low.includes('hockey')) return 'Hockey';
+                                    if (low.includes('sky sports') || low.includes('tnt sports') || low.includes('espn') || low.includes('dazn') || low.includes('bein')) return '24/7 Channels';
+                                    return 'Football';
+                                }
+
+                                function scan() {
+                                    var out = [];
+                                    var anchors = document.querySelectorAll('a[href]');
+                                    anchors.forEach(function(a) {
+                                        var href = a.href || '';
+                                        if (!href.includes('$SPORTS_DOMAIN')) return;
+                                        var cleanHref = href.replace(/\/$/, '');
+                                        if (cleanHref === window.location.origin) return;
+
+                                        var text = (a.innerText || a.textContent || '').replace(/\s+/g, ' ').trim();
+                                        if (text.length < 3 || text.length > 140) return;
+                                        var lowText = text.toLowerCase();
+                                        if (['home', 'login', 'register', 'discord', 'telegram', 'privacy', 'dmca', 'contact', 'terms', 'schedule'].includes(lowText)) return;
+
+                                        var img = a.querySelector('img');
+                                        var poster = img ? (img.src || img.getAttribute('data-src') || '') : '';
+
+                                        var timeEl = a.querySelector('.time, .date, time, .status, .badge');
+                                        var timeTxt = timeEl ? (timeEl.innerText || '').trim() : '';
+
+                                        var rawCat = '';
+                                        var section = a.closest('section, .category, .league, .sport-group, div');
+                                        if (section) {
+                                            var h = section.querySelector('h1, h2, h3, h4, .section-title, .category-title');
+                                            if (h && h.innerText) rawCat = h.innerText.trim();
+                                        }
+
+                                        out.push({
+                                            title: text,
+                                            url: href,
+                                            category: inferSport(text + ' ' + href, rawCat),
+                                            poster: poster,
+                                            time: timeTxt
+                                        });
+                                    });
+
+                                    if (out.length > 0 && window.ReedBridge) {
+                                        window.ReedBridge.onMatchesJson(JSON.stringify(out));
+                                    }
+                                }
+
+                                scan();
+                                setTimeout(scan, 1500);
+                                setTimeout(scan, 3500);
+                                setTimeout(scan, 6000);
+                            })();
+                        """.trimIndent()
+                        view?.evaluateJavascript(scrapeJs, null)
+                    }
+
+                    override fun shouldInterceptRequest(
+                        view: WebView?,
+                        request: WebResourceRequest?
+                    ): WebResourceResponse? {
+                        val lower = request?.url?.toString()?.lowercase() ?: return null
+                        val isAd = lower.contains("google-analytics") ||
+                            lower.contains("doubleclick") ||
+                            lower.contains("googlesyndication") ||
+                            lower.contains("popads") ||
+                            lower.contains("popcash") ||
+                            lower.contains("adsterra") ||
+                            lower.contains("propellerads") ||
+                            lower.contains("exoclick") ||
+                            lower.contains("yandex")
+                        return if (isAd) {
+                            WebResourceResponse("text/plain", "UTF-8", ByteArrayInputStream(ByteArray(0)))
+                        } else {
+                            null
+                        }
+                    }
+                }
+
+                loadUrl(SPORTS_BASE_URL)
+            }
+        }
+    )
+}
+
 private fun buildSportServerCandidates(
     selected: SportStreamItem,
     allStreams: List<SportStreamItem>
 ): List<SportStreamItem> {
-    val list = mutableListOf<SportStreamItem>()
-    if (selected.watchUrl.isNotEmpty()) {
-        list.add(selected)
-    }
-    if (selected.iframeUrl.isNotEmpty() && selected.iframeUrl != selected.watchUrl) {
-        list.add(
-            selected.copy(
-                id = "${selected.id}_iframe",
-                title = "${selected.title} (Direct Embed)",
-                watchUrl = selected.iframeUrl
-            )
-        )
-    }
+    val list = mutableListOf(selected)
     val keywords = selected.title
         .lowercase()
         .split(" ", "vs", "v", "-", "|", "(", ")")
@@ -669,38 +874,40 @@ private fun buildSportServerCandidates(
         .toSet()
 
     allStreams.forEach { other ->
-        if (other.id != selected.id && other.category.equals(selected.category, ignoreCase = true)) {
+        if (other.id != selected.id && other.watchUrl != selected.watchUrl) {
             val otherLower = other.title.lowercase()
             if (keywords.any { kw -> otherLower.contains(kw) }) {
                 list.add(other)
             }
         }
     }
-
-    return list.ifEmpty { listOf(selected) }
+    return list
 }
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun SportStreamExtractorOverlay(
     event: SportStreamItem,
+    serverTabOffset: Int,
     serverLabel: String,
     onSwitchServer: () -> Unit,
     onStreamResolved: (ResolvedStream) -> Unit,
     onUseVideoOnlyFallback: () -> Unit,
     onCancel: () -> Unit
 ) {
-    var captured by remember(event) { mutableStateOf(false) }
-    var statusText by remember(event) { mutableStateOf("Extracting direct stream for ${event.title}...") }
+    var captured by remember(event, serverTabOffset) { mutableStateOf(false) }
+    var statusText by remember(event, serverTabOffset) {
+        mutableStateOf("Connecting to stream for ${event.title}...")
+    }
 
     val targetUrl = remember(event) {
         event.watchUrl.ifEmpty { event.iframeUrl }
     }
 
-    LaunchedEffect(event) {
+    LaunchedEffect(event, serverTabOffset) {
         delay(6_000)
         if (!captured) {
-            statusText = "Negotiating stream token..."
+            statusText = "Checking stream servers..."
         }
         delay(8_000)
         if (!captured) {
@@ -715,7 +922,7 @@ fun SportStreamExtractorOverlay(
             .background(Color(0xFF0D0F14)),
         contentAlignment = Alignment.Center
     ) {
-        key(targetUrl) {
+        key(targetUrl, serverTabOffset) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -811,6 +1018,19 @@ fun SportStreamExtractorOverlay(
                                                 ifr.removeAttribute('sandbox');
                                                 ifr.src = ifr.src;
                                             });
+
+                                            // Click server tab if serverTabOffset > 0
+                                            var offset = $serverTabOffset;
+                                            if (offset > 0) {
+                                                var serverBtns = Array.from(document.querySelectorAll('button, a, li, [role="tab"]')).filter(function(el) {
+                                                    var txt = (el.innerText || '').trim().toLowerCase();
+                                                    return (txt.includes('server') || txt.includes('stream') || txt.includes('hd') || txt.includes('link') || /^s\d+$/.test(txt)) && txt.length < 28;
+                                                });
+                                                if (serverBtns.length > 1) {
+                                                    serverBtns[offset % serverBtns.length].click();
+                                                }
+                                            }
+
                                             function clickPlay() {
                                                 document.querySelectorAll('video').forEach(function(v) {
                                                     if (v.src && v.src.startsWith('http') && window.StreamHook) {
@@ -897,7 +1117,7 @@ fun SportStreamExtractorOverlay(
                                 }
                             }
 
-                            loadUrl(targetUrl, mapOf("Referer" to "https://ppv.st/"))
+                            loadUrl(targetUrl, mapOf("Referer" to SPORTS_BASE_URL))
                         }
                     }
                 )
@@ -1090,7 +1310,7 @@ fun SportWebFallbackPlayer(
                             ): Boolean {
                                 val nextUrl = request?.url?.toString() ?: return true
                                 val lower = nextUrl.lowercase()
-                                val isAllowed = lower.contains("ppv.") ||
+                                val isAllowed = lower.contains(SPORTS_DOMAIN) ||
                                     lower.contains("embed") ||
                                     lower.contains("player") ||
                                     lower.contains("stream")
@@ -1161,7 +1381,7 @@ fun SportWebFallbackPlayer(
                                 return null
                             }
                         }
-                        loadUrl(targetUrl, mapOf("Referer" to "https://ppv.st/"))
+                        loadUrl(targetUrl, mapOf("Referer" to SPORTS_BASE_URL))
                     }
                 }
             )
@@ -1280,90 +1500,6 @@ fun SportWebFallbackPlayer(
             }
         }
     }
-}
-
-private fun fetchPpvStreamsApi(): List<SportStreamItem> {
-    val endpoints = listOf(
-        "https://api.ppv.st/api/streams",
-        "https://ppv.st/api/streams"
-    )
-
-    for (endpoint in endpoints) {
-        val connection = (URL(endpoint).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 8000
-            readTimeout = 8000
-            setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36")
-            setRequestProperty("Accept", "application/json")
-            setRequestProperty("Referer", "https://ppv.st/")
-            setRequestProperty("Origin", "https://ppv.st")
-        }
-
-        try {
-            if (connection.responseCode != 200) continue
-            val raw = connection.inputStream.bufferedReader().use { it.readText() }
-            val root = JSONObject(raw)
-            val streamsArray = root.optJSONArray("streams") ?: continue
-
-            val result = mutableListOf<SportStreamItem>()
-            val nowSec = System.currentTimeMillis() / 1000L
-            val timeFmt = SimpleDateFormat("EEE HH:mm", Locale.getDefault())
-
-            for (i in 0 until streamsArray.length()) {
-                val group = streamsArray.getJSONObject(i)
-                val categoryName = group.optString("category", "Live Sports").trim().ifEmpty { "Live Sports" }
-                val items = group.optJSONArray("streams") ?: continue
-
-                for (j in 0 until items.length()) {
-                    val s = items.getJSONObject(j)
-                    val id = s.optString("id", "${i}_$j")
-                    val name = s.optString("name", "").trim()
-                    val uriName = s.optString("uri_name", "").trim()
-                    val iframe = s.optString("iframe", "").trim()
-                    val poster = s.optString("poster", "").trim()
-                    val alwaysLive = s.optInt("always_live", 0) == 1
-                    val startsAt = s.optLong("starts_at", 0L)
-
-                    if (name.isEmpty()) continue
-
-                    val watchUrl = if (uriName.isNotEmpty()) {
-                        "https://ppv.st/live/$uriName"
-                    } else {
-                        "https://ppv.st/"
-                    }
-
-                    val isLive = alwaysLive || (startsAt > 0L && startsAt <= nowSec)
-                    val timeLabel = when {
-                        alwaysLive -> "24/7 LIVE"
-                        startsAt > 0L && startsAt <= nowSec -> "LIVE NOW"
-                        startsAt > nowSec -> timeFmt.format(Date(startsAt * 1000L))
-                        else -> ""
-                    }
-
-                    result.add(
-                        SportStreamItem(
-                            id = id,
-                            title = name,
-                            category = categoryName,
-                            watchUrl = watchUrl,
-                            iframeUrl = iframe,
-                            posterUrl = poster,
-                            isLive = isLive,
-                            timeLabel = timeLabel
-                        )
-                    )
-                }
-            }
-
-            if (result.isNotEmpty()) {
-                return result
-            }
-        } catch (_: Exception) {
-        } finally {
-            connection.disconnect()
-        }
-    }
-
-    return emptyList()
 }
 
 @Composable
