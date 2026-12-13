@@ -66,7 +66,6 @@ import java.net.URL
 import java.net.URLEncoder
 
 private const val SPORTS_BASE_URL = "https://reedstreams.pk/"
-private const val SPORTS_DOMAIN = "reedstreams.pk"
 
 enum class AppSection {
     LAUNCHER,
@@ -298,12 +297,11 @@ fun SportsPortalScreen(
     var fallbackWebEvent by remember { mutableStateOf<SportStreamItem?>(null) }
     var reloadTrigger by remember { mutableIntStateOf(0) }
 
-    // Timeout safety if reedstreams.pk takes > 12s without returning links
     LaunchedEffect(reloadTrigger, isLoading) {
         if (isLoading) {
-            delay(12_000)
+            delay(15_000)
             if (isLoading && allStreams.isEmpty()) {
-                errorMsg = "Could not load sports matches from reedstreams.pk. Check internet/DNS or tap Retry."
+                errorMsg = "Could not load matches from reedstreams.pk. Check internet/DNS or tap Retry."
                 isLoading = false
             }
         }
@@ -357,6 +355,7 @@ fun SportsPortalScreen(
     if (webEvent != null) {
         SportWebFallbackPlayer(
             event = webEvent,
+            serverTabOffset = serverTabOffset,
             serverButtonLabel = serverLabel,
             onSwitchServer = { switchToNextSportServer() },
             onBack = {
@@ -417,7 +416,6 @@ fun SportsPortalScreen(
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
-        // Hidden pop-up-blocked scraper that loads https://reedstreams.pk/ and pushes matches into Compose
         key(reloadTrigger) {
             Box(
                 modifier = Modifier
@@ -760,8 +758,9 @@ fun ReedStreamsDirectoryScraper(
                         view: WebView?,
                         request: WebResourceRequest?
                     ): Boolean {
-                        val nextUrl = request?.url?.toString() ?: return true
-                        return !nextUrl.lowercase().contains(SPORTS_DOMAIN)
+                        val nextUrl = request?.url?.toString()?.lowercase() ?: return true
+                        val isAllowed = nextUrl.contains("reedstreams.") || nextUrl.contains("ddos-guard")
+                        return !isAllowed
                     }
 
                     override fun onPageFinished(view: WebView?, url: String?) {
@@ -786,26 +785,31 @@ fun ReedStreamsDirectoryScraper(
 
                                 function scan() {
                                     var out = [];
-                                    var anchors = document.querySelectorAll('a[href]');
-                                    anchors.forEach(function(a) {
-                                        var href = a.href || '';
-                                        if (!href.includes('$SPORTS_DOMAIN')) return;
+                                    var nodes = document.querySelectorAll('a[href], [data-href], [onclick]');
+                                    nodes.forEach(function(el) {
+                                        var href = el.href || el.getAttribute('data-href') || '';
+                                        if (!href && el.getAttribute('onclick')) {
+                                            var m = el.getAttribute('onclick').match(/['"](https?:\/\/[^'"]+|\/[^'"]+)['"]/);
+                                            if (m) href = new URL(m[1], window.location.origin).href;
+                                        }
+                                        if (!href || !href.startsWith('http')) return;
+                                        if (!href.includes('reedstreams.')) return;
                                         var cleanHref = href.replace(/\/$/, '');
                                         if (cleanHref === window.location.origin) return;
 
-                                        var text = (a.innerText || a.textContent || '').replace(/\s+/g, ' ').trim();
+                                        var text = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
                                         if (text.length < 3 || text.length > 140) return;
                                         var lowText = text.toLowerCase();
                                         if (['home', 'login', 'register', 'discord', 'telegram', 'privacy', 'dmca', 'contact', 'terms', 'schedule'].includes(lowText)) return;
 
-                                        var img = a.querySelector('img');
+                                        var img = el.querySelector('img');
                                         var poster = img ? (img.src || img.getAttribute('data-src') || '') : '';
 
-                                        var timeEl = a.querySelector('.time, .date, time, .status, .badge');
+                                        var timeEl = el.querySelector('.time, .date, time, .status, .badge');
                                         var timeTxt = timeEl ? (timeEl.innerText || '').trim() : '';
 
                                         var rawCat = '';
-                                        var section = a.closest('section, .category, .league, .sport-group, div');
+                                        var section = el.closest('section, .category, .league, .sport-group, div');
                                         if (section) {
                                             var h = section.querySelector('h1, h2, h3, h4, .section-title, .category-title');
                                             if (h && h.innerText) rawCat = h.innerText.trim();
@@ -828,7 +832,7 @@ fun ReedStreamsDirectoryScraper(
                                 scan();
                                 setTimeout(scan, 1500);
                                 setTimeout(scan, 3500);
-                                setTimeout(scan, 6000);
+                                setTimeout(scan, 6500);
                             })();
                         """.trimIndent()
                         view?.evaluateJavascript(scrapeJs, null)
@@ -905,11 +909,11 @@ fun SportStreamExtractorOverlay(
     }
 
     LaunchedEffect(event, serverTabOffset) {
-        delay(6_000)
+        delay(5_000)
         if (!captured) {
-            statusText = "Checking stream servers..."
+            statusText = "Checking Admin / stream servers..."
         }
-        delay(8_000)
+        delay(6_000)
         if (!captured) {
             captured = true
             onUseVideoOnlyFallback()
@@ -1019,12 +1023,12 @@ fun SportStreamExtractorOverlay(
                                                 ifr.src = ifr.src;
                                             });
 
-                                            // Click server tab if serverTabOffset > 0
+                                            // Target Reedstreams server buttons ("Admin 1", "Admin 2", "Server", "HD", etc.)
                                             var offset = $serverTabOffset;
                                             if (offset > 0) {
                                                 var serverBtns = Array.from(document.querySelectorAll('button, a, li, [role="tab"]')).filter(function(el) {
                                                     var txt = (el.innerText || '').trim().toLowerCase();
-                                                    return (txt.includes('server') || txt.includes('stream') || txt.includes('hd') || txt.includes('link') || /^s\d+$/.test(txt)) && txt.length < 28;
+                                                    return (txt.includes('admin') || txt.includes('server') || txt.includes('stream') || txt.includes('hd') || txt.includes('link') || /^s\d+$/.test(txt)) && txt.length < 28;
                                                 });
                                                 if (serverBtns.length > 1) {
                                                     serverBtns[offset % serverBtns.length].click();
@@ -1168,6 +1172,7 @@ fun SportStreamExtractorOverlay(
 @Composable
 fun SportWebFallbackPlayer(
     event: SportStreamItem,
+    serverTabOffset: Int = 0,
     serverButtonLabel: String,
     onSwitchServer: () -> Unit,
     onBack: () -> Unit
@@ -1215,7 +1220,7 @@ fun SportWebFallbackPlayer(
             .fillMaxSize()
             .background(Color.Black)
     ) {
-        key(targetUrl, reloadNonce) {
+        key(targetUrl, serverTabOffset, reloadNonce) {
             AndroidView(
                 modifier = Modifier.fillMaxSize(),
                 factory = { ctx ->
@@ -1310,7 +1315,8 @@ fun SportWebFallbackPlayer(
                             ): Boolean {
                                 val nextUrl = request?.url?.toString() ?: return true
                                 val lower = nextUrl.lowercase()
-                                val isAllowed = lower.contains(SPORTS_DOMAIN) ||
+                                val isAllowed = lower.contains("reedstreams.") ||
+                                    lower.contains("ddos-guard") ||
                                     lower.contains("embed") ||
                                     lower.contains("player") ||
                                     lower.contains("stream")
@@ -1328,16 +1334,32 @@ fun SportWebFallbackPlayer(
                                             s.innerHTML = 'header, nav, footer, .navbar, .chat, #chat, .sidebar, .ads, ins, [class*="login"], [class*="register"] { display: none !important; } body, html { background: #000 !important; margin: 0 !important; padding: 0 !important; }';
                                             document.head.appendChild(s);
                                         }
-                                        document.querySelectorAll('iframe').forEach(function(ifr) {
-                                            if (ifr.hasAttribute('sandbox')) {
-                                                ifr.removeAttribute('sandbox');
-                                                ifr.src = ifr.src;
+
+                                        var offset = $serverTabOffset;
+                                        if (offset > 0) {
+                                            var serverBtns = Array.from(document.querySelectorAll('button, a, li, [role="tab"]')).filter(function(el) {
+                                                var txt = (el.innerText || '').trim().toLowerCase();
+                                                return (txt.includes('admin') || txt.includes('server') || txt.includes('stream') || txt.includes('hd') || txt.includes('link') || /^s\d+$/.test(txt)) && txt.length < 28;
+                                            });
+                                            if (serverBtns.length > 1) {
+                                                serverBtns[offset % serverBtns.length].click();
                                             }
-                                            ifr.style.width = '100%';
-                                            ifr.style.minHeight = '85vh';
-                                            ifr.style.border = 'none';
-                                        });
+                                        }
+
+                                        function adjustIframes() {
+                                            document.querySelectorAll('iframe').forEach(function(ifr) {
+                                                if (ifr.hasAttribute('sandbox')) {
+                                                    ifr.removeAttribute('sandbox');
+                                                    ifr.src = ifr.src;
+                                                }
+                                                ifr.style.width = '100%';
+                                                ifr.style.minHeight = '85vh';
+                                                ifr.style.border = 'none';
+                                            });
+                                        }
+
                                         function kickStart() {
+                                            adjustIframes();
                                             document.querySelectorAll('video').forEach(function(v) {
                                                 v.setAttribute('controls', 'true');
                                                 v.setAttribute('playsinline', 'true');
@@ -1351,6 +1373,7 @@ fun SportWebFallbackPlayer(
                                         kickStart();
                                         setTimeout(kickStart, 1500);
                                         setTimeout(kickStart, 3500);
+                                        setTimeout(kickStart, 6000);
                                     })();
                                     """.trimIndent(),
                                     null
