@@ -3,6 +3,7 @@ package com.example.webtvlibrary
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
+import android.content.pm.ActivityInfo
 import android.graphics.Bitmap
 import android.os.Bundle
 import android.os.SystemClock
@@ -571,11 +572,15 @@ fun SportStreamPlayerView(
     var customVideoView by remember { mutableStateOf<android.view.View?>(null) }
     var controlsVisible by remember { mutableStateOf(true) }
     var reloadNonce by remember { mutableIntStateOf(0) }
+    var isZoomedFill by remember { mutableStateOf(false) }
 
-    // Keep screen awake & enable immersive fullscreen while watching sports
+    // Keep screen awake, switch to landscape widescreen, and hide system bars while watching
     DisposableEffect(context) {
         val activity = context as? Activity
         val window = activity?.window
+        val previousOrientation = activity?.requestedOrientation ?: ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+
         window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         val insetsController = window?.let { WindowCompat.getInsetsController(it, it.decorView) }
         insetsController?.apply {
@@ -583,6 +588,7 @@ fun SportStreamPlayerView(
             hide(WindowInsetsCompat.Type.systemBars())
         }
         onDispose {
+            activity?.requestedOrientation = previousOrientation
             window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             insetsController?.show(WindowInsetsCompat.Type.systemBars())
         }
@@ -604,9 +610,43 @@ fun SportStreamPlayerView(
         }
     }
 
-    // Load the main ppv.st watch page so all player scripts & tokens initialize properly
     val targetPlayUrl = remember(event) {
         event.watchUrl.ifEmpty { event.iframeUrl }
+    }
+
+    fun applyEdgeToEdgeFit(wv: WebView?, fillCrop: Boolean) {
+        val fitMode = if (fillCrop) "cover" else "contain"
+        val js = """
+            (function() {
+                if (!document.getElementById('clean-sport-player')) {
+                    var s = document.createElement('style');
+                    s.id = 'clean-sport-player';
+                    s.innerHTML = 'header, nav, footer, .navbar, .chat, #chat, .sidebar, .ads, ins, [class*="login"], [class*="register"] { display: none !important; } body, html { background: #000 !important; margin: 0 !important; padding: 0 !important; width: 100vw !important; height: 100vh !important; overflow: hidden !important; }';
+                    document.head.appendChild(s);
+                }
+
+                document.querySelectorAll('iframe').forEach(function(ifr) {
+                    if (ifr.hasAttribute('sandbox')) {
+                        ifr.removeAttribute('sandbox');
+                        ifr.src = ifr.src;
+                    }
+                    // Scale the iframe container edge-to-edge without altering inner <video> positioning
+                    ifr.style.position = 'fixed';
+                    ifr.style.top = '0';
+                    ifr.style.left = '0';
+                    ifr.style.width = '100vw';
+                    ifr.style.height = '100vh';
+                    ifr.style.border = 'none';
+                    ifr.style.zIndex = '9998';
+                });
+
+                document.querySelectorAll('video').forEach(function(v) {
+                    v.style.objectFit = '$fitMode';
+                    v.setAttribute('playsinline', 'true');
+                });
+            })();
+        """.trimIndent()
+        wv?.evaluateJavascript(js, null)
     }
 
     Box(
@@ -664,6 +704,8 @@ fun SportStreamPlayerView(
                             javaScriptEnabled = true
                             domStorageEnabled = true
                             databaseEnabled = true
+                            useWideViewPort = true
+                            loadWithOverviewMode = true
                             setSupportMultipleWindows(false)
                             javaScriptCanOpenWindowsAutomatically = false
                             mediaPlaybackRequiresUserGesture = false
@@ -718,25 +760,12 @@ fun SportStreamPlayerView(
                             override fun onPageFinished(view: WebView?, url: String?) {
                                 super.onPageFinished(view, url)
                                 isWebLoading = false
+                                applyEdgeToEdgeFit(view, isZoomedFill)
 
-                                // Clean site headers/chat while preserving native video player layout & controls
-                                val cleanPlayerJs = """
+                                val autoPlayJs = """
                                     (function() {
-                                        if (!document.getElementById('clean-sport-player')) {
-                                            var s = document.createElement('style');
-                                            s.id = 'clean-sport-player';
-                                            s.innerHTML = 'header, nav, footer, .navbar, .chat, #chat, .sidebar, .ads, ins, [class*="login"], [class*="register"] { display: none !important; } body, html { background: #000 !important; margin: 0 !important; padding: 0 !important; }';
-                                            document.head.appendChild(s);
-                                        }
-
-                                        document.querySelectorAll('iframe[sandbox]').forEach(function(ifr) {
-                                            ifr.removeAttribute('sandbox');
-                                            ifr.src = ifr.src;
-                                        });
-
                                         function tryPlay() {
                                             document.querySelectorAll('video').forEach(function(v) {
-                                                v.setAttribute('controls', 'true');
                                                 v.setAttribute('playsinline', 'true');
                                                 v.muted = false;
                                                 v.play().catch(function(){});
@@ -750,7 +779,7 @@ fun SportStreamPlayerView(
                                         setTimeout(tryPlay, 3500);
                                     })();
                                 """.trimIndent()
-                                view?.evaluateJavascript(cleanPlayerJs, null)
+                                view?.evaluateJavascript(autoPlayJs, null)
                             }
 
                             override fun shouldInterceptRequest(
@@ -850,6 +879,34 @@ fun SportStreamPlayerView(
                         )
                     ) {
                         Text("Play / Pause", fontSize = 12.sp)
+                    }
+
+                    OutlinedButton(
+                        onClick = {
+                            isZoomedFill = !isZoomedFill
+                            applyEdgeToEdgeFit(webViewRef, isZoomedFill)
+                            webViewRef?.evaluateJavascript(
+                                """
+                                (function() {
+                                    var target = document.querySelector('video') || document.querySelector('iframe');
+                                    if (target && target.requestFullscreen) {
+                                        target.requestFullscreen().catch(function(){});
+                                    } else if (target && target.webkitRequestFullscreen) {
+                                        target.webkitRequestFullscreen();
+                                    }
+                                })();
+                                """.trimIndent(),
+                                null
+                            )
+                        },
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, Color(0xFF3B82F6)),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = Color(0xCC111827),
+                            contentColor = Color.White
+                        )
+                    ) {
+                        Text(if (isZoomedFill) "Fit Screen" else "Full Screen", fontSize = 12.sp)
                     }
 
                     OutlinedButton(
