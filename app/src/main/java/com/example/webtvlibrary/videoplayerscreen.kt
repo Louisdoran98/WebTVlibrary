@@ -51,6 +51,8 @@ fun VideoPlayerScreen(
     stream: ResolvedStream,
     nextEpisodeLabel: String? = null,
     onNextEpisode: (() -> Unit)? = null,
+    serverButtonLabel: String? = "Switch Server",
+    onSwitchServer: (() -> Unit)? = null,
     onPlaybackError: ((String) -> Unit)? = null,
     onProgressUpdate: (positionMs: Long, durationMs: Long) -> Unit,
     onBack: () -> Unit
@@ -61,7 +63,6 @@ fun VideoPlayerScreen(
     var controlsVisible by remember { mutableStateOf(true) }
     var playerViewRef by remember { mutableStateOf<PlayerView?>(null) }
 
-    // Keep screen awake & enable immersive fullscreen without forcing orientation restarts
     DisposableEffect(context) {
         val activity = context as? Activity
         val window = activity?.window
@@ -188,7 +189,6 @@ fun VideoPlayerScreen(
             },
         contentAlignment = Alignment.Center
     ) {
-        // TextureView prevents Compose surface clipping / black video screens
         AndroidView(
             factory = { ctx ->
                 TextureView(ctx).apply {
@@ -199,7 +199,6 @@ fun VideoPlayerScreen(
             modifier = Modifier.fillMaxSize()
         )
 
-        // Overlay PlayerView for scrub bar and transport buttons
         AndroidView(
             factory = { ctx ->
                 PlayerView(ctx).apply {
@@ -214,7 +213,7 @@ fun VideoPlayerScreen(
             modifier = Modifier.fillMaxSize()
         )
 
-        // Top Bar Overlay (Back, Title, External Player, Next Episode)
+        // Top Bar Overlay (Back, Title, Switch Server, External Player, Next Episode)
         AnimatedVisibility(
             visible = controlsVisible || isBuffering,
             enter = fadeIn(),
@@ -263,6 +262,25 @@ fun VideoPlayerScreen(
                 }
 
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (onSwitchServer != null && serverButtonLabel != null) {
+                        OutlinedButton(
+                            onClick = {
+                                if (exoPlayer.duration > 0L) {
+                                    onProgressUpdate(exoPlayer.currentPosition, exoPlayer.duration)
+                                }
+                                onSwitchServer()
+                            },
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, Color(0xFFF59E0B)),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                containerColor = Color(0xCC111827),
+                                contentColor = Color.White
+                            )
+                        ) {
+                            Text(serverButtonLabel, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+
                     OutlinedButton(
                         onClick = {
                             runCatching {

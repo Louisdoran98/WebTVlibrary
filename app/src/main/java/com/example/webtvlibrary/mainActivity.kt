@@ -9,6 +9,7 @@ import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.WindowManager
+import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -286,7 +287,11 @@ fun SportsPortalScreen(
     var searchQuery by remember { mutableStateOf("") }
     var isLoading by remember { mutableStateOf(true) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
-    var resolvingEvent by remember { mutableStateOf<SportStreamItem?>(null) }
+
+    // Server queue for the currently selected sport event so you can cycle servers at any time
+    var serverCandidates by remember { mutableStateOf<List<SportStreamItem>>(emptyList()) }
+    var activeServerIdx by remember { mutableIntStateOf(0) }
+    var isExtracting by remember { mutableStateOf(false) }
     var activeSportStream by remember { mutableStateOf<ResolvedStream?>(null) }
     var fallbackWebEvent by remember { mutableStateOf<SportStreamItem?>(null) }
     var reloadTrigger by remember { mutableIntStateOf(0) }
@@ -304,54 +309,84 @@ fun SportsPortalScreen(
         isLoading = false
     }
 
-    // 1. Play resolved sports stream inside VideoPlayerScreen (ExoPlayer), with automatic Web Player failover on error
+    val currentEvent = serverCandidates.getOrNull(activeServerIdx)
+    val serverLabel = if (serverCandidates.size > 1) {
+        "Switch Server (${activeServerIdx + 1}/${serverCandidates.size})"
+    } else {
+        "Switch Server"
+    }
+
+    fun switchToNextSportServer() {
+        if (serverCandidates.isEmpty()) return
+        val nextIdx = (activeServerIdx + 1) % serverCandidates.size
+        activeServerIdx = nextIdx
+        activeSportStream = null
+        fallbackWebEvent = null
+        isExtracting = true
+    }
+
+    // 1. Primary Built-In Player (VideoPlayerScreen / ExoPlayer)
     val currentStream = activeSportStream
     if (currentStream != null) {
-        val currentEventSnapshot = resolvingEvent
         VideoPlayerScreen(
             stream = currentStream,
+            serverButtonLabel = serverLabel,
+            onSwitchServer = { switchToNextSportServer() },
             onPlaybackError = {
                 activeSportStream = null
-                if (currentEventSnapshot != null) {
-                    fallbackWebEvent = currentEventSnapshot
+                if (currentEvent != null) {
+                    fallbackWebEvent = currentEvent
                 }
             },
             onProgressUpdate = { _, _ -> },
             onBack = {
                 activeSportStream = null
-                resolvingEvent = null
+                isExtracting = false
+                serverCandidates = emptyList()
             }
         )
         return
     }
 
-    // 2. Clean WebView Player (used automatically for Darts/Football WASM/tokenized embeds or on ExoPlayer Source error)
+    // 2. Last-Resort Video-Only Player (if stream uses binary MSE/WASM with no standalone URL)
     val webEvent = fallbackWebEvent
     if (webEvent != null) {
         SportWebFallbackPlayer(
             event = webEvent,
+            serverButtonLabel = serverLabel,
+            onSwitchServer = { switchToNextSportServer() },
             onBack = {
                 fallbackWebEvent = null
-                resolvingEvent = null
+                isExtracting = false
+                serverCandidates = emptyList()
             }
         )
         return
     }
 
-    // 3. Extract the direct stream URL for the selected match (or route straight to Web Player for WASM embeds)
-    val targetEvent = resolvingEvent
-    if (targetEvent != null) {
-        BackHandler { resolvingEvent = null }
+    // 3. Background Stream Extractor
+    if (isExtracting && currentEvent != null) {
+        BackHandler {
+            isExtracting = false
+            serverCandidates = emptyList()
+        }
 
         SportStreamExtractorOverlay(
-            event = targetEvent,
+            event = currentEvent,
+            serverLabel = serverLabel,
+            onSwitchServer = { switchToNextSportServer() },
             onStreamResolved = { stream ->
+                isExtracting = false
                 activeSportStream = stream
             },
-            onUseWebPlayer = {
-                fallbackWebEvent = targetEvent
+            onUseVideoOnlyFallback = {
+                isExtracting = false
+                fallbackWebEvent = currentEvent
             },
-            onCancel = { resolvingEvent = null }
+            onCancel = {
+                isExtracting = false
+                serverCandidates = emptyList()
+            }
         )
         return
     }
@@ -401,7 +436,7 @@ fun SportsPortalScreen(
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = "Select a sport below, then click any match to watch",
+                        text = "Select a sport below, then click any match to play in built-in player",
                         color = Color(0xFF6EE7B7),
                         fontSize = 12.sp
                     )
@@ -528,7 +563,11 @@ fun SportsPortalScreen(
                                 .onFocusChanged { isFocused = it.isFocused }
                                 .focusable()
                                 .clickable {
-                                    resolvingEvent = event
+                                    // Build ordered list of servers/mirrors for this event so "Switch Server" cycles cleanly
+                                    val candidates = buildSportServerCandidates(event, allStreams)
+                                    serverCandidates = candidates
+                                    activeServerIdx = 0
+                                    isExtracting = true
                                 }
                                 .padding(14.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -606,28 +645,70 @@ fun SportsPortalScreen(
     }
 }
 
+private fun buildSportServerCandidates(
+    selected: SportStreamItem,
+    allStreams: List<SportStreamItem>
+): List<SportStreamItem> {
+    val list = mutableListOf<SportStreamItem>()
+    // 1. Primary watchUrl
+    if (selected.watchUrl.isNotEmpty()) {
+        list.add(selected)
+    }
+    // 2. Direct iframeUrl as a separate server candidate if distinct
+    if (selected.iframeUrl.isNotEmpty() && selected.iframeUrl != selected.watchUrl) {
+        list.add(
+            selected.copy(
+                id = "${selected.id}_iframe",
+                title = "${selected.title} (Direct Embed)",
+                watchUrl = selected.iframeUrl
+            )
+        )
+    }
+    // 3. Other streams in the same category with matching team/event keywords
+    val keywords = selected.title
+        .lowercase()
+        .split(" ", "vs", "v", "-", "|", "(", ")")
+        .filter { it.length >= 4 }
+        .toSet()
+
+    allStreams.forEach { other ->
+        if (other.id != selected.id && other.category.equals(selected.category, ignoreCase = true)) {
+            val otherLower = other.title.lowercase()
+            if (keywords.any { kw -> otherLower.contains(kw) }) {
+                list.add(other)
+            }
+        }
+    }
+
+    return list.ifEmpty { listOf(selected) }
+}
+
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun SportStreamExtractorOverlay(
     event: SportStreamItem,
+    serverLabel: String,
+    onSwitchServer: () -> Unit,
     onStreamResolved: (ResolvedStream) -> Unit,
-    onUseWebPlayer: () -> Unit,
+    onUseVideoOnlyFallback: () -> Unit,
     onCancel: () -> Unit
 ) {
-    var captured by remember { mutableStateOf(false) }
-    var statusText by remember { mutableStateOf("Connecting to stream for ${event.title}...") }
+    var captured by remember(event) { mutableStateOf(false) }
+    var statusText by remember(event) { mutableStateOf("Extracting direct stream for ${event.title}...") }
 
-    // Always load watchUrl (ppv.st/live/...) first so ppv.st establishes its session & stream tokens
     val targetUrl = remember(event) {
         event.watchUrl.ifEmpty { event.iframeUrl }
     }
 
-    // If no standalone stream URL is captured within 7 seconds (e.g. WASM/encrypted player), switch automatically to Web Player
     LaunchedEffect(event) {
-        delay(7_000)
+        delay(6_000)
+        if (!captured) {
+            statusText = "Negotiating stream token..."
+        }
+        delay(8_000)
         if (!captured) {
             captured = true
-            onUseWebPlayer()
+            onUseVideoOnlyFallback()
         }
     }
 
@@ -660,19 +741,69 @@ fun SportStreamExtractorOverlay(
                                     "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
                             }
 
+                            addJavascriptInterface(
+                                object {
+                                    @JavascriptInterface
+                                    fun onUrlCaptured(streamUrl: String, pageOrigin: String) {
+                                        if (!captured && streamUrl.startsWith("http")) {
+                                            captured = true
+                                            post {
+                                                stopLoading()
+                                                onStreamResolved(
+                                                    ResolvedStream(
+                                                        streamUrl = streamUrl,
+                                                        referer = targetUrl,
+                                                        origin = pageOrigin,
+                                                        progressKey = "sport_${event.id}",
+                                                        title = event.title,
+                                                        subtitle = event.category,
+                                                        startPositionMs = 0L
+                                                    )
+                                                )
+                                            }
+                                        }
+                                    }
+                                },
+                                "StreamHook"
+                            )
+
                             webChromeClient = WebChromeClient()
 
                             webViewClient = object : WebViewClient() {
                                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                                     super.onPageStarted(view, url, favicon)
-                                    view?.evaluateJavascript(
-                                        """
-                                        try {
-                                            Object.defineProperty(window, 'frameElement', { get: function() { return null; } });
-                                        } catch(e) {}
-                                        """.trimIndent(),
-                                        null
-                                    )
+                                    val hookJs = """
+                                        (function() {
+                                            try {
+                                                Object.defineProperty(window, 'frameElement', { get: function() { return null; } });
+                                            } catch(e) {}
+
+                                            function checkAndReport(u) {
+                                                if (!u || typeof u !== 'string') return;
+                                                var low = u.toLowerCase();
+                                                if ((low.includes('.m3u8') || low.includes('.mp4') || low.includes('/playlist/') || low.includes('/manifest/')) && !low.endsWith('.ts') && !low.endsWith('.js')) {
+                                                    var fullUrl = new URL(u, window.location.href).href;
+                                                    if (window.StreamHook) {
+                                                        window.StreamHook.onUrlCaptured(fullUrl, window.location.origin);
+                                                    }
+                                                }
+                                            }
+
+                                            var origFetch = window.fetch;
+                                            window.fetch = function(input, init) {
+                                                var reqUrl = (typeof input === 'string') ? input : (input && input.url);
+                                                checkAndReport(reqUrl);
+                                                return origFetch.apply(this, arguments);
+                                            };
+
+                                            var origOpen = XMLHttpRequest.prototype.open;
+                                            XMLHttpRequest.prototype.open = function(method, url) {
+                                                checkAndReport(url);
+                                                return origOpen.apply(this, arguments);
+                                            };
+                                        })();
+                                    """.trimIndent()
+                                    view?.evaluateJavascript(hookJs, null)
                                 }
 
                                 override fun onPageFinished(view: WebView?, url: String?) {
@@ -685,6 +816,9 @@ fun SportStreamExtractorOverlay(
                                             });
                                             function clickPlay() {
                                                 document.querySelectorAll('video').forEach(function(v) {
+                                                    if (v.src && v.src.startsWith('http') && window.StreamHook) {
+                                                        window.StreamHook.onUrlCaptured(v.src, window.location.origin);
+                                                    }
                                                     v.muted = true;
                                                     v.play().catch(function(){});
                                                 });
@@ -693,8 +827,8 @@ fun SportStreamExtractorOverlay(
                                                 });
                                             }
                                             clickPlay();
-                                            setTimeout(clickPlay, 1200);
-                                            setTimeout(clickPlay, 2800);
+                                            setTimeout(clickPlay, 1500);
+                                            setTimeout(clickPlay, 3500);
                                         })();
                                     """.trimIndent()
                                     view?.evaluateJavascript(triggerPlayJs, null)
@@ -720,20 +854,6 @@ fun SportStreamExtractorOverlay(
 
                                     if (isAd) {
                                         return WebResourceResponse("text/plain", "UTF-8", ByteArrayInputStream(ByteArray(0)))
-                                    }
-
-                                    // Detect WASM/tokenized embeds (used heavily on Darts & Football) and route straight to Web Player
-                                    val isTokenLockedPlayer = lower.contains("pooembed") ||
-                                        lower.contains(".wasm") ||
-                                        lower.contains("streamed.su")
-
-                                    if (isTokenLockedPlayer && !captured) {
-                                        captured = true
-                                        post {
-                                            stopLoading()
-                                            onUseWebPlayer()
-                                        }
-                                        return null
                                     }
 
                                     val isStaticAsset = lower.endsWith(".js") ||
@@ -810,11 +930,11 @@ fun SportStreamExtractorOverlay(
                 OutlinedButton(
                     onClick = {
                         captured = true
-                        onUseWebPlayer()
+                        onSwitchServer()
                     },
-                    border = BorderStroke(1.dp, Color(0xFF10B981))
+                    border = BorderStroke(1.dp, Color(0xFFF59E0B))
                 ) {
-                    Text("Open Web Player", color = Color.White)
+                    Text(serverLabel, color = Color.White)
                 }
                 OutlinedButton(
                     onClick = onCancel,
@@ -831,6 +951,8 @@ fun SportStreamExtractorOverlay(
 @Composable
 fun SportWebFallbackPlayer(
     event: SportStreamItem,
+    serverButtonLabel: String,
+    onSwitchServer: () -> Unit,
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
@@ -839,7 +961,6 @@ fun SportWebFallbackPlayer(
     var reloadNonce by remember { mutableIntStateOf(0) }
     var customVideoView by remember { mutableStateOf<android.view.View?>(null) }
 
-    // Load watchUrl (ppv.st/live/...) first so ppv.st initializes its session token properly
     val targetUrl = remember(event) { event.watchUrl.ifEmpty { event.iframeUrl } }
 
     DisposableEffect(context) {
@@ -986,7 +1107,7 @@ fun SportWebFallbackPlayer(
                                         if (!document.getElementById('clean-sport-fallback')) {
                                             var s = document.createElement('style');
                                             s.id = 'clean-sport-fallback';
-                                            s.innerHTML = 'header, nav, footer, .navbar, .chat, #chat, .sidebar, .ads, ins, [class*="login"], [class*="register"] { display: none !important; } body, html { background: #000 !important; margin: 0 !important; padding: 0 !important; }';
+                                            s.innerHTML = 'body * { visibility: hidden !important; } iframe, iframe *, video, video * { visibility: visible !important; } body, html { background: #000 !important; margin: 0 !important; padding: 0 !important; overflow: hidden !important; }';
                                             document.head.appendChild(s);
                                         }
                                         document.querySelectorAll('iframe[sandbox]').forEach(function(ifr) {
@@ -1092,6 +1213,18 @@ fun SportWebFallbackPlayer(
                 }
 
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = onSwitchServer,
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, Color(0xFFF59E0B)),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = Color(0xCC111827),
+                            contentColor = Color.White
+                        )
+                    ) {
+                        Text(serverButtonLabel, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    }
+
                     OutlinedButton(
                         onClick = {
                             webViewRef?.evaluateJavascript(
@@ -1225,6 +1358,7 @@ fun FastWebTvApp(
     var activeUrlIndex by remember { mutableIntStateOf(0) }
     var lookupStatus by remember { mutableStateOf("") }
     var revealWebPlayer by remember { mutableStateOf(false) }
+    var initialServerJump by remember { mutableIntStateOf(0) }
 
     var searchQuery by remember { mutableStateOf("") }
     var popularMovies by remember { mutableStateOf<List<MediaItemCard>>(emptyList()) }
@@ -1276,6 +1410,7 @@ fun FastWebTvApp(
         candidateWatchUrls = emptyList()
         activeUrlIndex = 0
         revealWebPlayer = false
+        initialServerJump = 0
         lookupStatus = "Finding stream ID for ${target.item.title}..."
 
         if (target.item.mediaType == "series" && activeSeriesEpisodes.isEmpty()) {
@@ -1344,6 +1479,13 @@ fun FastWebTvApp(
                     }
                 }
             },
+            serverButtonLabel = "Switch Server",
+            onSwitchServer = {
+                // Return to server extractor with server tab list revealed and incremented
+                activeStream = null
+                initialServerJump += 1
+                revealWebPlayer = true
+            },
             onProgressUpdate = { posMs, durMs ->
                 val t = streamTarget ?: return@VideoPlayerScreen
                 WatchHistoryStore.save(
@@ -1391,7 +1533,7 @@ fun FastWebTvApp(
             val urlToLoad = candidateWatchUrls.getOrNull(activeUrlIndex)
 
             if (urlToLoad != null) {
-                key(urlToLoad) {
+                key(urlToLoad, initialServerJump) {
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
@@ -1399,9 +1541,12 @@ fun FastWebTvApp(
                     ) {
                         InteractiveStreamSniffer(
                             targetUrl = urlToLoad,
+                            initialServerOffset = initialServerJump,
                             showDebugBar = revealWebPlayer,
                             onStatusUpdate = { status -> lookupStatus = status },
                             onStreamFound = { streamUrl, referer, origin ->
+                                val savedPos = WatchHistoryStore.getForId(context, activeTarget.item.id)?.positionMs
+                                    ?: activeTarget.resumePositionMs
                                 val pKey = if (activeTarget.item.mediaType == "series") {
                                     "${activeTarget.item.id}_s${activeTarget.season}_e${activeTarget.episode}"
                                 } else {
@@ -1419,7 +1564,7 @@ fun FastWebTvApp(
                                     progressKey = pKey,
                                     title = activeTarget.item.title,
                                     subtitle = sub,
-                                    startPositionMs = activeTarget.resumePositionMs
+                                    startPositionMs = savedPos
                                 )
                             }
                         )
@@ -2094,6 +2239,7 @@ fun MediaRow(
 @Composable
 fun InteractiveStreamSniffer(
     targetUrl: String,
+    initialServerOffset: Int = 0,
     showDebugBar: Boolean = false,
     onStatusUpdate: (String) -> Unit = {},
     onStreamFound: (streamUrl: String, referer: String, origin: String) -> Unit
@@ -2102,8 +2248,29 @@ fun InteractiveStreamSniffer(
     var lastUrlSeen by remember { mutableStateOf("Loading page...") }
     var webViewInstance by remember { mutableStateOf<WebView?>(null) }
 
-    LaunchedEffect(targetUrl) {
-        var serverIndex = 1
+    LaunchedEffect(targetUrl, initialServerOffset) {
+        var serverIndex = 1 + initialServerOffset
+        if (initialServerOffset > 0) {
+            delay(2_500)
+            val wv = webViewInstance
+            if (wv != null && !captured) {
+                onStatusUpdate("Switching to server ${serverIndex}...")
+                val jumpJs = """
+                    (function() {
+                        var candidates = Array.from(document.querySelectorAll('button, a, li, div[role="tab"]')).filter(function(el) {
+                            var txt = (el.innerText || '').trim().toLowerCase();
+                            return (txt.includes('server') || txt.includes('vidsrc') || txt.includes('embed') || txt.includes('player') || /^s\d+$/.test(txt)) && txt.length < 30;
+                        });
+                        if (candidates.length > 1) {
+                            var target = candidates[$initialServerOffset % candidates.length];
+                            target.click();
+                        }
+                    })();
+                """.trimIndent()
+                wv.evaluateJavascript(jumpJs, null)
+            }
+        }
+
         while (!captured) {
             delay(5_000)
             if (captured) break
@@ -2156,7 +2323,7 @@ fun InteractiveStreamSniffer(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Text(
-                    text = "Network: $lastUrlSeen",
+                    text = "Pick a server tab below or wait for auto-capture • $lastUrlSeen",
                     color = Color(0xFF9CA3AF),
                     fontSize = 11.sp,
                     maxLines = 1,
