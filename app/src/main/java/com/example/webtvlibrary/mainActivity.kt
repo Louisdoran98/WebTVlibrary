@@ -299,7 +299,6 @@ fun SportsPortalScreen(
         isLoading = false
     }
 
-    // Active Stream Playback Screen
     val playingEvent = activeEvent
     if (playingEvent != null) {
         SportStreamPlayerView(
@@ -332,7 +331,6 @@ fun SportsPortalScreen(
             .background(Color(0xFF0D0F14))
             .padding(horizontal = 32.dp, vertical = 20.dp)
     ) {
-        // Top Header + Search + Refresh
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -391,7 +389,6 @@ fun SportsPortalScreen(
 
         Spacer(modifier = Modifier.height(16.dp))
 
-        // Sport Category Filter Pills (Football, Boxing, UFC, Basketball, Darts, etc.)
         if (categories.size > 1) {
             LazyRow(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -570,6 +567,7 @@ fun SportStreamPlayerView(
     var useWebPlayerOnly by remember { mutableStateOf(false) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var isWebLoading by remember { mutableStateOf(true) }
+    var customVideoView by remember { mutableStateOf<android.view.View?>(null) }
 
     // Keep screen awake & enable immersive fullscreen while watching sports
     DisposableEffect(context) {
@@ -587,7 +585,6 @@ fun SportStreamPlayerView(
         }
     }
 
-    // If ExoPlayer works for this stream, play natively; if WASM/token protection fails, fall back cleanly to WebView player
     val nativeStream = exoStream
     if (nativeStream != null && !useWebPlayerOnly) {
         VideoPlayerScreen(
@@ -602,7 +599,13 @@ fun SportStreamPlayerView(
         return
     }
 
-    BackHandler { onBack() }
+    BackHandler {
+        if (customVideoView != null) {
+            customVideoView = null
+        } else {
+            onBack()
+        }
+    }
 
     val targetPlayUrl = remember(event) {
         event.iframeUrl.ifEmpty { event.watchUrl }
@@ -618,7 +621,6 @@ fun SportStreamPlayerView(
             factory = { ctx ->
                 object : WebView(ctx) {
                     override fun dispatchKeyEvent(keyEvent: KeyEvent?): Boolean {
-                        // Pressing D-Pad Center / Enter on a TV remote taps the center of the video player to play/pause
                         if (keyEvent != null &&
                             keyEvent.action == KeyEvent.ACTION_UP &&
                             (keyEvent.keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyEvent.keyCode == KeyEvent.KEYCODE_ENTER)
@@ -638,6 +640,7 @@ fun SportStreamPlayerView(
                     }
                 }.apply {
                     webViewRef = this
+                    setLayerType(android.view.View.LAYER_TYPE_HARDWARE, null)
                     setBackgroundColor(android.graphics.Color.BLACK)
                     keepScreenOn = true
                     isFocusable = true
@@ -663,6 +666,14 @@ fun SportStreamPlayerView(
                             isUserGesture: Boolean,
                             resultMsg: android.os.Message?
                         ): Boolean = false
+
+                        override fun onShowCustomView(view: android.view.View?, callback: CustomViewCallback?) {
+                            customVideoView = view
+                        }
+
+                        override fun onHideCustomView() {
+                            customVideoView = null
+                        }
                     }
 
                     webViewClient = object : WebViewClient() {
@@ -695,23 +706,31 @@ fun SportStreamPlayerView(
                             super.onPageFinished(view, url)
                             isWebLoading = false
 
-                            // Strip page headers, login bars, chat, and ads so ONLY the video player fills the screen
+                            // Hide site chrome without breaking hardware video surface layout inside iframes
                             val cleanPlayerJs = """
                                 (function() {
                                     if (!document.getElementById('clean-sport-player')) {
                                         var s = document.createElement('style');
                                         s.id = 'clean-sport-player';
-                                        s.innerHTML = 'header, nav, footer, .navbar, .chat, #chat, .sidebar, .ads, ins, [class*="banner"], [class*="login"], [class*="register"] { display: none !important; } body, html { background: #000 !important; margin: 0 !important; padding: 0 !important; overflow: hidden !important; } iframe, video { position: fixed !important; top: 0 !important; left: 0 !important; width: 100vw !important; height: 100vh !important; border: none !important; z-index: 9999 !important; }';
+                                        s.innerHTML = 'header, nav, footer, .navbar, .chat, #chat, .sidebar, .ads, ins, [class*="banner"], [class*="login"], [class*="register"] { display: none !important; } body, html { background: #000 !important; margin: 0 !important; padding: 0 !important; width: 100% !important; height: 100% !important; overflow: hidden !important; }';
                                         document.head.appendChild(s);
                                     }
 
-                                    document.querySelectorAll('iframe[sandbox]').forEach(function(ifr) {
-                                        ifr.removeAttribute('sandbox');
-                                        ifr.src = ifr.src;
+                                    document.querySelectorAll('iframe').forEach(function(ifr) {
+                                        if (ifr.hasAttribute('sandbox')) {
+                                            ifr.removeAttribute('sandbox');
+                                            ifr.src = ifr.src;
+                                        }
+                                        ifr.style.width = '100vw';
+                                        ifr.style.height = '100vh';
+                                        ifr.style.border = 'none';
                                     });
 
                                     function tryPlay() {
                                         document.querySelectorAll('video').forEach(function(v) {
+                                            v.style.width = '100%';
+                                            v.style.height = '100%';
+                                            v.style.objectFit = 'contain';
                                             v.muted = false;
                                             v.play().catch(function(){});
                                         });
@@ -749,7 +768,6 @@ fun SportStreamPlayerView(
                                 return WebResourceResponse("text/plain", "UTF-8", ByteArrayInputStream(ByteArray(0)))
                             }
 
-                            // Only hand off standard non-WASM HLS/MP4 URLs to ExoPlayer if fallback hasn't triggered
                             if (!useWebPlayerOnly && exoStream == null) {
                                 val isStandardHls = (lower.contains(".m3u8") || lower.contains(".mp4")) &&
                                     !lower.endsWith(".js") &&
@@ -783,6 +801,17 @@ fun SportStreamPlayerView(
                 }
             }
         )
+
+        // Render native HTML5 fullscreen custom view if triggered by the web player
+        val fsView = customVideoView
+        if (fsView != null) {
+            AndroidView(
+                factory = { fsView },
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black)
+            )
+        }
 
         if (isWebLoading) {
             Box(
