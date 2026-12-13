@@ -289,7 +289,6 @@ fun SportsPortalScreen(
     var resolvingEvent by remember { mutableStateOf<SportStreamItem?>(null) }
     var activeSportStream by remember { mutableStateOf<ResolvedStream?>(null) }
     var fallbackWebEvent by remember { mutableStateOf<SportStreamItem?>(null) }
-    var playerErrorMsg by remember { mutableStateOf<String?>(null) }
     var reloadTrigger by remember { mutableIntStateOf(0) }
 
     LaunchedEffect(reloadTrigger) {
@@ -305,7 +304,7 @@ fun SportsPortalScreen(
         isLoading = false
     }
 
-    // 1. Play resolved sports stream inside the native VideoPlayerScreen (ExoPlayer)
+    // 1. Play resolved sports stream inside VideoPlayerScreen (ExoPlayer), with automatic Web Player failover on error
     val currentStream = activeSportStream
     if (currentStream != null) {
         val currentEventSnapshot = resolvingEvent
@@ -315,8 +314,6 @@ fun SportsPortalScreen(
                 activeSportStream = null
                 if (currentEventSnapshot != null) {
                     fallbackWebEvent = currentEventSnapshot
-                } else {
-                    playerErrorMsg = "Source error on stream. Try another link."
                 }
             },
             onProgressUpdate = { _, _ -> },
@@ -328,7 +325,7 @@ fun SportsPortalScreen(
         return
     }
 
-    // 2. Automatic WebView player fallback if ExoPlayer encounters a WASM/token-locked source error
+    // 2. Clean WebView Player (used automatically for Darts/Football WASM/tokenized embeds or on ExoPlayer Source error)
     val webEvent = fallbackWebEvent
     if (webEvent != null) {
         SportWebFallbackPlayer(
@@ -341,7 +338,7 @@ fun SportsPortalScreen(
         return
     }
 
-    // 3. Extract the direct stream URL for the selected match and hand off to VideoPlayerScreen
+    // 3. Extract the direct stream URL for the selected match (or route straight to Web Player for WASM embeds)
     val targetEvent = resolvingEvent
     if (targetEvent != null) {
         BackHandler { resolvingEvent = null }
@@ -349,8 +346,10 @@ fun SportsPortalScreen(
         SportStreamExtractorOverlay(
             event = targetEvent,
             onStreamResolved = { stream ->
-                // Keep resolvingEvent populated so onPlaybackError can fall back to SportWebFallbackPlayer
                 activeSportStream = stream
+            },
+            onUseWebPlayer = {
+                fallbackWebEvent = targetEvent
             },
             onCancel = { resolvingEvent = null }
         )
@@ -402,7 +401,7 @@ fun SportsPortalScreen(
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = "Select a sport below, then click any match to play in native player",
+                        text = "Select a sport below, then click any match to watch",
                         color = Color(0xFF6EE7B7),
                         fontSize = 12.sp
                     )
@@ -434,15 +433,6 @@ fun SportsPortalScreen(
                     Text("Refresh", color = Color.White, fontSize = 13.sp)
                 }
             }
-        }
-
-        if (playerErrorMsg != null) {
-            Spacer(modifier = Modifier.height(10.dp))
-            Text(
-                text = playerErrorMsg ?: "",
-                color = Color(0xFFF87171),
-                fontSize = 13.sp
-            )
         }
 
         Spacer(modifier = Modifier.height(16.dp))
@@ -538,7 +528,6 @@ fun SportsPortalScreen(
                                 .onFocusChanged { isFocused = it.isFocused }
                                 .focusable()
                                 .clickable {
-                                    playerErrorMsg = null
                                     resolvingEvent = event
                                 }
                                 .padding(14.dp),
@@ -622,25 +611,23 @@ fun SportsPortalScreen(
 fun SportStreamExtractorOverlay(
     event: SportStreamItem,
     onStreamResolved: (ResolvedStream) -> Unit,
+    onUseWebPlayer: () -> Unit,
     onCancel: () -> Unit
 ) {
     var captured by remember { mutableStateOf(false) }
     var statusText by remember { mutableStateOf("Connecting to stream for ${event.title}...") }
-    var useAltRoute by remember { mutableStateOf(false) }
 
-    val targetUrl = remember(event, useAltRoute) {
-        if (!useAltRoute && event.iframeUrl.isNotEmpty()) {
-            event.iframeUrl
-        } else {
-            event.watchUrl.ifEmpty { event.iframeUrl }
-        }
+    // Always load watchUrl (ppv.st/live/...) first so ppv.st establishes its session & stream tokens
+    val targetUrl = remember(event) {
+        event.watchUrl.ifEmpty { event.iframeUrl }
     }
 
+    // If no standalone stream URL is captured within 7 seconds (e.g. WASM/encrypted player), switch automatically to Web Player
     LaunchedEffect(event) {
-        delay(10_000)
-        if (!captured && event.iframeUrl.isNotEmpty() && event.watchUrl.isNotEmpty()) {
-            statusText = "Trying alternate stream route..."
-            useAltRoute = true
+        delay(7_000)
+        if (!captured) {
+            captured = true
+            onUseWebPlayer()
         }
     }
 
@@ -706,8 +693,8 @@ fun SportStreamExtractorOverlay(
                                                 });
                                             }
                                             clickPlay();
-                                            setTimeout(clickPlay, 1500);
-                                            setTimeout(clickPlay, 3500);
+                                            setTimeout(clickPlay, 1200);
+                                            setTimeout(clickPlay, 2800);
                                         })();
                                     """.trimIndent()
                                     view?.evaluateJavascript(triggerPlayJs, null)
@@ -733,6 +720,20 @@ fun SportStreamExtractorOverlay(
 
                                     if (isAd) {
                                         return WebResourceResponse("text/plain", "UTF-8", ByteArrayInputStream(ByteArray(0)))
+                                    }
+
+                                    // Detect WASM/tokenized embeds (used heavily on Darts & Football) and route straight to Web Player
+                                    val isTokenLockedPlayer = lower.contains("pooembed") ||
+                                        lower.contains(".wasm") ||
+                                        lower.contains("streamed.su")
+
+                                    if (isTokenLockedPlayer && !captured) {
+                                        captured = true
+                                        post {
+                                            stopLoading()
+                                            onUseWebPlayer()
+                                        }
+                                        return null
                                     }
 
                                     val isStaticAsset = lower.endsWith(".js") ||
@@ -805,11 +806,22 @@ fun SportStreamExtractorOverlay(
                 fontSize = 14.sp
             )
             Spacer(modifier = Modifier.height(24.dp))
-            OutlinedButton(
-                onClick = onCancel,
-                border = BorderStroke(1.dp, Color(0xFF374151))
-            ) {
-                Text("Cancel", color = Color.LightGray)
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                OutlinedButton(
+                    onClick = {
+                        captured = true
+                        onUseWebPlayer()
+                    },
+                    border = BorderStroke(1.dp, Color(0xFF10B981))
+                ) {
+                    Text("Open Web Player", color = Color.White)
+                }
+                OutlinedButton(
+                    onClick = onCancel,
+                    border = BorderStroke(1.dp, Color(0xFF374151))
+                ) {
+                    Text("Cancel", color = Color.LightGray)
+                }
             }
         }
     }
@@ -825,8 +837,10 @@ fun SportWebFallbackPlayer(
     var controlsVisible by remember { mutableStateOf(true) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var reloadNonce by remember { mutableIntStateOf(0) }
+    var customVideoView by remember { mutableStateOf<android.view.View?>(null) }
 
-    val targetUrl = remember(event) { event.iframeUrl.ifEmpty { event.watchUrl } }
+    // Load watchUrl (ppv.st/live/...) first so ppv.st initializes its session token properly
+    val targetUrl = remember(event) { event.watchUrl.ifEmpty { event.iframeUrl } }
 
     DisposableEffect(context) {
         val activity = context as? Activity
@@ -850,7 +864,13 @@ fun SportWebFallbackPlayer(
         }
     }
 
-    BackHandler { onBack() }
+    BackHandler {
+        if (customVideoView != null) {
+            customVideoView = null
+        } else {
+            onBack()
+        }
+    }
 
     Box(
         modifier = Modifier
@@ -915,7 +935,23 @@ fun SportWebFallbackPlayer(
                                 "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
                         }
 
-                        webChromeClient = WebChromeClient()
+                        webChromeClient = object : WebChromeClient() {
+                            override fun onCreateWindow(
+                                view: WebView?,
+                                isDialog: Boolean,
+                                isUserGesture: Boolean,
+                                resultMsg: android.os.Message?
+                            ): Boolean = false
+
+                            override fun onShowCustomView(view: android.view.View?, callback: CustomViewCallback?) {
+                                customVideoView = view
+                            }
+
+                            override fun onHideCustomView() {
+                                customVideoView = null
+                            }
+                        }
+
                         webViewClient = object : WebViewClient() {
                             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                                 super.onPageStarted(view, url, favicon)
@@ -929,32 +965,91 @@ fun SportWebFallbackPlayer(
                                 )
                             }
 
+                            override fun shouldOverrideUrlLoading(
+                                view: WebView?,
+                                request: WebResourceRequest?
+                            ): Boolean {
+                                val nextUrl = request?.url?.toString() ?: return true
+                                val lower = nextUrl.lowercase()
+                                val isAllowed = lower.contains("ppv.") ||
+                                    lower.contains("embed") ||
+                                    lower.contains("player") ||
+                                    lower.contains("stream")
+                                return !isAllowed
+                            }
+
                             override fun onPageFinished(view: WebView?, url: String?) {
                                 super.onPageFinished(view, url)
                                 view?.evaluateJavascript(
                                     """
                                     (function() {
-                                        var s = document.createElement('style');
-                                        s.innerHTML = 'header, nav, footer, .navbar, .chat, #chat, .sidebar, .ads, ins, [class*="login"], [class*="register"] { display: none !important; } body, html { background: #000 !important; margin: 0 !important; padding: 0 !important; }';
-                                        document.head.appendChild(s);
+                                        if (!document.getElementById('clean-sport-fallback')) {
+                                            var s = document.createElement('style');
+                                            s.id = 'clean-sport-fallback';
+                                            s.innerHTML = 'header, nav, footer, .navbar, .chat, #chat, .sidebar, .ads, ins, [class*="login"], [class*="register"] { display: none !important; } body, html { background: #000 !important; margin: 0 !important; padding: 0 !important; }';
+                                            document.head.appendChild(s);
+                                        }
                                         document.querySelectorAll('iframe[sandbox]').forEach(function(ifr) {
                                             ifr.removeAttribute('sandbox');
                                             ifr.src = ifr.src;
                                         });
-                                        document.querySelectorAll('video').forEach(function(v) {
-                                            v.setAttribute('controls', 'true');
-                                            v.muted = false;
-                                            v.play().catch(function(){});
-                                        });
+                                        function kickStart() {
+                                            document.querySelectorAll('video').forEach(function(v) {
+                                                v.setAttribute('controls', 'true');
+                                                v.setAttribute('playsinline', 'true');
+                                                v.muted = false;
+                                                v.play().catch(function(){});
+                                            });
+                                            document.querySelectorAll('button, .play-btn, .vjs-big-play-button, [aria-label*="Play"]').forEach(function(b) {
+                                                b.click();
+                                            });
+                                        }
+                                        kickStart();
+                                        setTimeout(kickStart, 1500);
+                                        setTimeout(kickStart, 3500);
                                     })();
                                     """.trimIndent(),
                                     null
                                 )
                             }
+
+                            override fun shouldInterceptRequest(
+                                view: WebView?,
+                                request: WebResourceRequest?
+                            ): WebResourceResponse? {
+                                val url = request?.url?.toString() ?: return null
+                                val lower = url.lowercase()
+
+                                val isAd = lower.contains("google-analytics") ||
+                                    lower.contains("doubleclick") ||
+                                    lower.contains("googlesyndication") ||
+                                    lower.contains("popads") ||
+                                    lower.contains("popcash") ||
+                                    lower.contains("adsterra") ||
+                                    lower.contains("propellerads") ||
+                                    lower.contains("exoclick") ||
+                                    lower.contains("yandex") ||
+                                    lower.contains("histats")
+
+                                if (isAd) {
+                                    return WebResourceResponse("text/plain", "UTF-8", ByteArrayInputStream(ByteArray(0)))
+                                }
+                                return null
+                            }
                         }
                         loadUrl(targetUrl, mapOf("Referer" to "https://ppv.st/"))
                     }
                 }
+            )
+        }
+
+        val fsView = customVideoView
+        if (fsView != null) {
+            AndroidView(
+                factory = { fsView },
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black)
             )
         }
 
@@ -988,7 +1083,7 @@ fun SportWebFallbackPlayer(
                     }
                     Spacer(modifier = Modifier.width(12.dp))
                     Text(
-                        text = "${event.title} (Web Player)",
+                        text = event.title,
                         color = Color.White,
                         fontSize = 15.sp,
                         fontWeight = FontWeight.Bold,
@@ -996,16 +1091,35 @@ fun SportWebFallbackPlayer(
                     )
                 }
 
-                OutlinedButton(
-                    onClick = { reloadNonce++ },
-                    shape = RoundedCornerShape(8.dp),
-                    border = BorderStroke(1.dp, Color(0xFF10B981)),
-                    colors = ButtonDefaults.outlinedButtonColors(
-                        containerColor = Color(0xCC111827),
-                        contentColor = Color.White
-                    )
-                ) {
-                    Text("Reload", fontSize = 12.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = {
+                            webViewRef?.evaluateJavascript(
+                                "document.querySelectorAll('video').forEach(v => v.paused ? v.play() : v.pause());",
+                                null
+                            )
+                        },
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, Color(0xFF10B981)),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = Color(0xCC111827),
+                            contentColor = Color.White
+                        )
+                    ) {
+                        Text("Play / Pause", fontSize = 12.sp)
+                    }
+
+                    OutlinedButton(
+                        onClick = { reloadNonce++ },
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, Color(0xFF4B5563)),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = Color(0xCC111827),
+                            contentColor = Color.LightGray
+                        )
+                    ) {
+                        Text("Reload", fontSize = 12.sp)
+                    }
                 }
             }
         }
