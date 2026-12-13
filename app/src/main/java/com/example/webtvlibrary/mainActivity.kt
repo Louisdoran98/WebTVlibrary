@@ -3,7 +3,9 @@ package com.example.webtvlibrary
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
+import android.net.Uri
 import android.os.Bundle
 import android.os.SystemClock
 import android.view.KeyEvent
@@ -347,7 +349,7 @@ fun SportsPortalScreen(
         return
     }
 
-    // 2. Last-Resort Video-Only Player (if stream uses binary MSE/WASM with no standalone URL)
+    // 2. Last-Resort WebView Player (if stream uses binary MSE/WASM with no standalone URL)
     val webEvent = fallbackWebEvent
     if (webEvent != null) {
         SportWebFallbackPlayer(
@@ -1032,7 +1034,6 @@ fun SportWebFallbackPlayer(
                         }
                     }.apply {
                         webViewRef = this
-                        setLayerType(android.view.View.LAYER_TYPE_HARDWARE, null)
                         setBackgroundColor(android.graphics.Color.BLACK)
                         keepScreenOn = true
                         isFocusable = true
@@ -1043,6 +1044,8 @@ fun SportWebFallbackPlayer(
                             javaScriptEnabled = true
                             domStorageEnabled = true
                             databaseEnabled = true
+                            useWideViewPort = true
+                            loadWithOverviewMode = true
                             setSupportMultipleWindows(false)
                             javaScriptCanOpenWindowsAutomatically = false
                             mediaPlaybackRequiresUserGesture = false
@@ -1096,19 +1099,23 @@ fun SportWebFallbackPlayer(
 
                             override fun onPageFinished(view: WebView?, url: String?) {
                                 super.onPageFinished(view, url)
-                                // Only hide site headers/chat/ads — never hide video wrapper divs with visibility:hidden
                                 view?.evaluateJavascript(
                                     """
                                     (function() {
                                         if (!document.getElementById('clean-sport-fallback')) {
                                             var s = document.createElement('style');
                                             s.id = 'clean-sport-fallback';
-                                            s.innerHTML = 'header, nav, footer, .navbar, .chat, #chat, .sidebar, .ads, ins, [class*="login"], [class*="register"] { display: none !important; } body, html { background: #000 !important; margin: 0 !important; padding: 0 !important; width: 100% !important; height: 100% !important; overflow: hidden !important; } iframe { position: fixed !important; top: 0 !important; left: 0 !important; width: 100vw !important; height: 100vh !important; border: none !important; z-index: 9998 !important; }';
+                                            s.innerHTML = 'header, nav, footer, .navbar, .chat, #chat, .sidebar, .ads, ins, [class*="login"], [class*="register"] { display: none !important; } body, html { background: #000 !important; margin: 0 !important; padding: 0 !important; }';
                                             document.head.appendChild(s);
                                         }
-                                        document.querySelectorAll('iframe[sandbox]').forEach(function(ifr) {
-                                            ifr.removeAttribute('sandbox');
-                                            ifr.src = ifr.src;
+                                        document.querySelectorAll('iframe').forEach(function(ifr) {
+                                            if (ifr.hasAttribute('sandbox')) {
+                                                ifr.removeAttribute('sandbox');
+                                                ifr.src = ifr.src;
+                                            }
+                                            ifr.style.width = '100%';
+                                            ifr.style.minHeight = '85vh';
+                                            ifr.style.border = 'none';
                                         });
                                         function kickStart() {
                                             document.querySelectorAll('video').forEach(function(v) {
@@ -1236,6 +1243,26 @@ fun SportWebFallbackPlayer(
                         )
                     ) {
                         Text("Play / Pause", fontSize = 12.sp)
+                    }
+
+                    OutlinedButton(
+                        onClick = {
+                            runCatching {
+                                val intent = Intent(
+                                    Intent.ACTION_VIEW,
+                                    Uri.parse(targetUrl)
+                                )
+                                context.startActivity(intent)
+                            }
+                        },
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, Color(0xFF3B82F6)),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = Color(0xCC111827),
+                            contentColor = Color.White
+                        )
+                    ) {
+                        Text("Browser", fontSize = 12.sp)
                     }
 
                     OutlinedButton(
