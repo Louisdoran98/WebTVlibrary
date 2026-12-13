@@ -1,6 +1,8 @@
 package com.example.webtvlibrary
 
 import android.app.Activity
+import android.content.Intent
+import android.net.Uri
 import android.view.TextureView
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
@@ -33,7 +35,6 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
-import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
@@ -48,7 +49,7 @@ fun VideoPlayerScreen(
     stream: ResolvedStream,
     nextEpisodeLabel: String? = null,
     onNextEpisode: (() -> Unit)? = null,
-    onPlaybackError: (() -> Unit)? = null,
+    onPlaybackError: ((String) -> Unit)? = null,
     onProgressUpdate: (positionMs: Long, durationMs: Long) -> Unit,
     onBack: () -> Unit
 ) {
@@ -56,10 +57,9 @@ fun VideoPlayerScreen(
     var isBuffering by remember { mutableStateOf(true) }
     var isPlaying by remember { mutableStateOf(true) }
     var controlsVisible by remember { mutableStateOf(true) }
-    var hasRenderedFirstFrame by remember { mutableStateOf(false) }
     var playerViewRef by remember { mutableStateOf<PlayerView?>(null) }
 
-    // Keep screen awake & enable immersive fullscreen while playing
+    // Keep screen awake & enable immersive fullscreen without forcing orientation restarts
     DisposableEffect(context) {
         val activity = context as? Activity
         val window = activity?.window
@@ -112,18 +112,8 @@ fun VideoPlayerScreen(
                         isPlaying = playing
                     }
 
-                    override fun onRenderedFirstFrame() {
-                        hasRenderedFirstFrame = true
-                    }
-
-                    override fun onVideoSizeChanged(videoSize: VideoSize) {
-                        if (videoSize.width > 0 && videoSize.height > 0) {
-                            hasRenderedFirstFrame = true
-                        }
-                    }
-
                     override fun onPlayerError(error: PlaybackException) {
-                        onPlaybackError?.invoke()
+                        onPlaybackError?.invoke(error.message ?: "Stream playback error")
                     }
                 })
                 setMediaItem(MediaItem.fromUri(stream.streamUrl))
@@ -135,27 +125,6 @@ fun VideoPlayerScreen(
             }
     }
 
-    // If audio plays for > 6 seconds with zero video frames rendered (black screen), trigger fallback
-    LaunchedEffect(stream, isPlaying, hasRenderedFirstFrame) {
-        if (isPlaying && !hasRenderedFirstFrame && onPlaybackError != null) {
-            delay(6_000)
-            if (!hasRenderedFirstFrame) {
-                onPlaybackError()
-            }
-        }
-    }
-
-    // If stream stays stuck buffering for > 12 seconds, trigger fallback
-    LaunchedEffect(stream, isBuffering) {
-        if (isBuffering && onPlaybackError != null) {
-            delay(12_000)
-            if (isBuffering) {
-                onPlaybackError()
-            }
-        }
-    }
-
-    // Auto-hide custom overlay controls after 4 seconds when playing
     LaunchedEffect(controlsVisible, isPlaying) {
         if (controlsVisible && isPlaying) {
             delay(4_000)
@@ -207,7 +176,7 @@ fun VideoPlayerScreen(
             },
         contentAlignment = Alignment.Center
     ) {
-        // Render directly to a TextureView so Compose never clips or hides the video surface
+        // TextureView prevents Compose surface clipping / black video screens
         AndroidView(
             factory = { ctx ->
                 TextureView(ctx).apply {
@@ -218,7 +187,7 @@ fun VideoPlayerScreen(
             modifier = Modifier.fillMaxSize()
         )
 
-        // Overlay PlayerView solely for transport controls (scrubber, seek, pause/play)
+        // Overlay PlayerView for scrub bar and transport buttons
         AndroidView(
             factory = { ctx ->
                 PlayerView(ctx).apply {
@@ -233,7 +202,7 @@ fun VideoPlayerScreen(
             modifier = Modifier.fillMaxSize()
         )
 
-        // Top bar overlay (Back + Title + Next Episode button) always responsive on tap
+        // Top Bar Overlay (Back, Title, External Player, Next Episode)
         AnimatedVisibility(
             visible = controlsVisible || isBuffering,
             enter = fadeIn(),
@@ -245,7 +214,7 @@ fun VideoPlayerScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(Color(0x99000000))
+                    .background(Color(0xB3000000))
                     .padding(horizontal = 24.dp, vertical = 14.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
@@ -281,26 +250,48 @@ fun VideoPlayerScreen(
                     }
                 }
 
-                if (onNextEpisode != null && nextEpisodeLabel != null) {
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     OutlinedButton(
                         onClick = {
-                            if (exoPlayer.duration > 0L) {
-                                onProgressUpdate(exoPlayer.currentPosition, exoPlayer.duration)
+                            runCatching {
+                                val intent = Intent(Intent.ACTION_VIEW).apply {
+                                    setDataAndType(Uri.parse(stream.streamUrl), "video/*")
+                                    putExtra("headers", arrayOf("Referer", stream.referer))
+                                }
+                                context.startActivity(Intent.createChooser(intent, "Open stream in"))
                             }
-                            onNextEpisode()
                         },
                         shape = RoundedCornerShape(8.dp),
-                        border = BorderStroke(1.dp, Color(0xFF3B82F6)),
+                        border = BorderStroke(1.dp, Color(0xFF10B981)),
                         colors = ButtonDefaults.outlinedButtonColors(
                             containerColor = Color(0xCC111827),
                             contentColor = Color.White
                         )
                     ) {
-                        Text(
-                            text = nextEpisodeLabel,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
+                        Text("External Player", fontSize = 12.sp)
+                    }
+
+                    if (onNextEpisode != null && nextEpisodeLabel != null) {
+                        OutlinedButton(
+                            onClick = {
+                                if (exoPlayer.duration > 0L) {
+                                    onProgressUpdate(exoPlayer.currentPosition, exoPlayer.duration)
+                                }
+                                onNextEpisode()
+                            },
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, Color(0xFF3B82F6)),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                containerColor = Color(0xCC111827),
+                                contentColor = Color.White
+                            )
+                        ) {
+                            Text(
+                                text = nextEpisodeLabel,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
                     }
                 }
             }
