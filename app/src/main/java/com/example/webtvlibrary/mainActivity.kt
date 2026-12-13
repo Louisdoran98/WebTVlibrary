@@ -288,7 +288,6 @@ fun SportsPortalScreen(
     var isLoading by remember { mutableStateOf(true) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
 
-    // Server queue for the currently selected sport event so you can cycle servers at any time
     var serverCandidates by remember { mutableStateOf<List<SportStreamItem>>(emptyList()) }
     var activeServerIdx by remember { mutableIntStateOf(0) }
     var isExtracting by remember { mutableStateOf(false) }
@@ -563,7 +562,6 @@ fun SportsPortalScreen(
                                 .onFocusChanged { isFocused = it.isFocused }
                                 .focusable()
                                 .clickable {
-                                    // Build ordered list of servers/mirrors for this event so "Switch Server" cycles cleanly
                                     val candidates = buildSportServerCandidates(event, allStreams)
                                     serverCandidates = candidates
                                     activeServerIdx = 0
@@ -650,11 +648,9 @@ private fun buildSportServerCandidates(
     allStreams: List<SportStreamItem>
 ): List<SportStreamItem> {
     val list = mutableListOf<SportStreamItem>()
-    // 1. Primary watchUrl
     if (selected.watchUrl.isNotEmpty()) {
         list.add(selected)
     }
-    // 2. Direct iframeUrl as a separate server candidate if distinct
     if (selected.iframeUrl.isNotEmpty() && selected.iframeUrl != selected.watchUrl) {
         list.add(
             selected.copy(
@@ -664,7 +660,6 @@ private fun buildSportServerCandidates(
             )
         )
     }
-    // 3. Other streams in the same category with matching team/event keywords
     val keywords = selected.title
         .lowercase()
         .split(" ", "vs", "v", "-", "|", "(", ")")
@@ -1101,13 +1096,14 @@ fun SportWebFallbackPlayer(
 
                             override fun onPageFinished(view: WebView?, url: String?) {
                                 super.onPageFinished(view, url)
+                                // Only hide site headers/chat/ads — never hide video wrapper divs with visibility:hidden
                                 view?.evaluateJavascript(
                                     """
                                     (function() {
                                         if (!document.getElementById('clean-sport-fallback')) {
                                             var s = document.createElement('style');
                                             s.id = 'clean-sport-fallback';
-                                            s.innerHTML = 'body * { visibility: hidden !important; } iframe, iframe *, video, video * { visibility: visible !important; } body, html { background: #000 !important; margin: 0 !important; padding: 0 !important; overflow: hidden !important; }';
+                                            s.innerHTML = 'header, nav, footer, .navbar, .chat, #chat, .sidebar, .ads, ins, [class*="login"], [class*="register"] { display: none !important; } body, html { background: #000 !important; margin: 0 !important; padding: 0 !important; width: 100% !important; height: 100% !important; overflow: hidden !important; } iframe { position: fixed !important; top: 0 !important; left: 0 !important; width: 100vw !important; height: 100vh !important; border: none !important; z-index: 9998 !important; }';
                                             document.head.appendChild(s);
                                         }
                                         document.querySelectorAll('iframe[sandbox]').forEach(function(ifr) {
@@ -1481,7 +1477,6 @@ fun FastWebTvApp(
             },
             serverButtonLabel = "Switch Server",
             onSwitchServer = {
-                // Return to server extractor with server tab list revealed and incremented
                 activeStream = null
                 initialServerJump += 1
                 revealWebPlayer = true
