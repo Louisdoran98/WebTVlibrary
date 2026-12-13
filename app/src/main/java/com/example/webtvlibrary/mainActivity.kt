@@ -18,6 +18,9 @@ import android.webkit.WebViewClient
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -563,11 +566,11 @@ fun SportStreamPlayerView(
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
-    var exoStream by remember { mutableStateOf<ResolvedStream?>(null) }
-    var useWebPlayerOnly by remember { mutableStateOf(false) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var isWebLoading by remember { mutableStateOf(true) }
     var customVideoView by remember { mutableStateOf<android.view.View?>(null) }
+    var controlsVisible by remember { mutableStateOf(true) }
+    var reloadNonce by remember { mutableIntStateOf(0) }
 
     // Keep screen awake & enable immersive fullscreen while watching sports
     DisposableEffect(context) {
@@ -585,18 +588,12 @@ fun SportStreamPlayerView(
         }
     }
 
-    val nativeStream = exoStream
-    if (nativeStream != null && !useWebPlayerOnly) {
-        VideoPlayerScreen(
-            stream = nativeStream,
-            onPlaybackError = {
-                exoStream = null
-                useWebPlayerOnly = true
-            },
-            onProgressUpdate = { _, _ -> },
-            onBack = onBack
-        )
-        return
+    // Auto-hide top control bar after 4 seconds
+    LaunchedEffect(controlsVisible) {
+        if (controlsVisible) {
+            delay(4_000)
+            controlsVisible = false
+        }
     }
 
     BackHandler {
@@ -607,8 +604,9 @@ fun SportStreamPlayerView(
         }
     }
 
+    // Load the main ppv.st watch page so all player scripts & tokens initialize properly
     val targetPlayUrl = remember(event) {
-        event.iframeUrl.ifEmpty { event.watchUrl }
+        event.watchUrl.ifEmpty { event.iframeUrl }
     }
 
     Box(
@@ -616,191 +614,175 @@ fun SportStreamPlayerView(
             .fillMaxSize()
             .background(Color.Black)
     ) {
-        AndroidView(
-            modifier = Modifier.fillMaxSize(),
-            factory = { ctx ->
-                object : WebView(ctx) {
-                    override fun dispatchKeyEvent(keyEvent: KeyEvent?): Boolean {
-                        if (keyEvent != null &&
-                            keyEvent.action == KeyEvent.ACTION_UP &&
-                            (keyEvent.keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyEvent.keyCode == KeyEvent.KEYCODE_ENTER)
-                        ) {
-                            val cx = width / 2f
-                            val cy = height / 2f
-                            val downTime = SystemClock.uptimeMillis()
-                            val down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, cx, cy, 0)
-                            val up = MotionEvent.obtain(downTime, downTime + 40, MotionEvent.ACTION_UP, cx, cy, 0)
-                            dispatchTouchEvent(down)
-                            dispatchTouchEvent(up)
-                            down.recycle()
-                            up.recycle()
-                            return true
-                        }
-                        return super.dispatchKeyEvent(keyEvent)
-                    }
-                }.apply {
-                    webViewRef = this
-                    setLayerType(android.view.View.LAYER_TYPE_HARDWARE, null)
-                    setBackgroundColor(android.graphics.Color.BLACK)
-                    keepScreenOn = true
-                    isFocusable = true
-                    isFocusableInTouchMode = true
-                    requestFocus()
-
-                    settings.apply {
-                        javaScriptEnabled = true
-                        domStorageEnabled = true
-                        databaseEnabled = true
-                        setSupportMultipleWindows(false)
-                        javaScriptCanOpenWindowsAutomatically = false
-                        mediaPlaybackRequiresUserGesture = false
-                        mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-                        userAgentString =
-                            "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
-                    }
-
-                    webChromeClient = object : WebChromeClient() {
-                        override fun onCreateWindow(
-                            view: WebView?,
-                            isDialog: Boolean,
-                            isUserGesture: Boolean,
-                            resultMsg: android.os.Message?
-                        ): Boolean = false
-
-                        override fun onShowCustomView(view: android.view.View?, callback: CustomViewCallback?) {
-                            customVideoView = view
-                        }
-
-                        override fun onHideCustomView() {
-                            customVideoView = null
-                        }
-                    }
-
-                    webViewClient = object : WebViewClient() {
-                        override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
-                            super.onPageStarted(view, url, favicon)
-                            view?.evaluateJavascript(
-                                """
-                                try {
-                                    Object.defineProperty(window, 'frameElement', { get: function() { return null; } });
-                                } catch(e) {}
-                                """.trimIndent(),
-                                null
-                            )
-                        }
-
-                        override fun shouldOverrideUrlLoading(
-                            view: WebView?,
-                            request: WebResourceRequest?
-                        ): Boolean {
-                            val nextUrl = request?.url?.toString() ?: return true
-                            val lower = nextUrl.lowercase()
-                            val isAllowed = lower.contains("ppv.") ||
-                                lower.contains("embed") ||
-                                lower.contains("player") ||
-                                lower.contains("stream")
-                            return !isAllowed
-                        }
-
-                        override fun onPageFinished(view: WebView?, url: String?) {
-                            super.onPageFinished(view, url)
-                            isWebLoading = false
-
-                            // Hide site chrome without breaking hardware video surface layout inside iframes
-                            val cleanPlayerJs = """
-                                (function() {
-                                    if (!document.getElementById('clean-sport-player')) {
-                                        var s = document.createElement('style');
-                                        s.id = 'clean-sport-player';
-                                        s.innerHTML = 'header, nav, footer, .navbar, .chat, #chat, .sidebar, .ads, ins, [class*="banner"], [class*="login"], [class*="register"] { display: none !important; } body, html { background: #000 !important; margin: 0 !important; padding: 0 !important; width: 100% !important; height: 100% !important; overflow: hidden !important; }';
-                                        document.head.appendChild(s);
-                                    }
-
-                                    document.querySelectorAll('iframe').forEach(function(ifr) {
-                                        if (ifr.hasAttribute('sandbox')) {
-                                            ifr.removeAttribute('sandbox');
-                                            ifr.src = ifr.src;
-                                        }
-                                        ifr.style.width = '100vw';
-                                        ifr.style.height = '100vh';
-                                        ifr.style.border = 'none';
-                                    });
-
-                                    function tryPlay() {
-                                        document.querySelectorAll('video').forEach(function(v) {
-                                            v.style.width = '100%';
-                                            v.style.height = '100%';
-                                            v.style.objectFit = 'contain';
-                                            v.muted = false;
-                                            v.play().catch(function(){});
-                                        });
-                                        document.querySelectorAll('button, .play-btn, .vjs-big-play-button, [aria-label*="Play"]').forEach(function(b) {
-                                            b.click();
-                                        });
-                                    }
-                                    tryPlay();
-                                    setTimeout(tryPlay, 1500);
-                                    setTimeout(tryPlay, 3500);
-                                })();
-                            """.trimIndent()
-                            view?.evaluateJavascript(cleanPlayerJs, null)
-                        }
-
-                        override fun shouldInterceptRequest(
-                            view: WebView?,
-                            request: WebResourceRequest?
-                        ): WebResourceResponse? {
-                            val url = request?.url?.toString() ?: return null
-                            val lower = url.lowercase()
-
-                            val isAd = lower.contains("google-analytics") ||
-                                lower.contains("doubleclick") ||
-                                lower.contains("googlesyndication") ||
-                                lower.contains("popads") ||
-                                lower.contains("popcash") ||
-                                lower.contains("adsterra") ||
-                                lower.contains("propellerads") ||
-                                lower.contains("exoclick") ||
-                                lower.contains("yandex") ||
-                                lower.contains("histats")
-
-                            if (isAd) {
-                                return WebResourceResponse("text/plain", "UTF-8", ByteArrayInputStream(ByteArray(0)))
+        key(targetPlayUrl, reloadNonce) {
+            AndroidView(
+                modifier = Modifier.fillMaxSize(),
+                factory = { ctx ->
+                    object : WebView(ctx) {
+                        override fun onTouchEvent(event: MotionEvent?): Boolean {
+                            if (event?.action == MotionEvent.ACTION_UP) {
+                                controlsVisible = !controlsVisible
                             }
+                            return super.onTouchEvent(event)
+                        }
 
-                            if (!useWebPlayerOnly && exoStream == null) {
-                                val isStandardHls = (lower.contains(".m3u8") || lower.contains(".mp4")) &&
-                                    !lower.endsWith(".js") &&
-                                    !lower.endsWith(".ts") &&
-                                    !lower.contains("pooembed")
-
-                                if (isStandardHls) {
-                                    val headers = request.requestHeaders ?: emptyMap()
-                                    val referer = headers["Referer"] ?: headers["referer"] ?: targetPlayUrl
-                                    val origin = headers["Origin"] ?: headers["origin"] ?: ""
-                                    post {
-                                        exoStream = ResolvedStream(
-                                            streamUrl = url,
-                                            referer = referer,
-                                            origin = origin,
-                                            progressKey = "sport_${event.id}",
-                                            title = event.title,
-                                            subtitle = event.category,
-                                            startPositionMs = 0L
-                                        )
-                                    }
+                        override fun dispatchKeyEvent(keyEvent: KeyEvent?): Boolean {
+                            if (keyEvent != null && keyEvent.action == KeyEvent.ACTION_UP) {
+                                if (keyEvent.keyCode == KeyEvent.KEYCODE_DPAD_UP ||
+                                    keyEvent.keyCode == KeyEvent.KEYCODE_MENU
+                                ) {
+                                    controlsVisible = !controlsVisible
+                                    return true
+                                }
+                                if (keyEvent.keyCode == KeyEvent.KEYCODE_DPAD_CENTER ||
+                                    keyEvent.keyCode == KeyEvent.KEYCODE_ENTER
+                                ) {
+                                    val cx = width / 2f
+                                    val cy = height / 2f
+                                    val downTime = SystemClock.uptimeMillis()
+                                    val down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, cx, cy, 0)
+                                    val up = MotionEvent.obtain(downTime, downTime + 40, MotionEvent.ACTION_UP, cx, cy, 0)
+                                    dispatchTouchEvent(down)
+                                    dispatchTouchEvent(up)
+                                    down.recycle()
+                                    up.recycle()
+                                    return true
                                 }
                             }
-
-                            return null
+                            return super.dispatchKeyEvent(keyEvent)
                         }
-                    }
+                    }.apply {
+                        webViewRef = this
+                        setLayerType(android.view.View.LAYER_TYPE_HARDWARE, null)
+                        setBackgroundColor(android.graphics.Color.BLACK)
+                        keepScreenOn = true
+                        isFocusable = true
+                        isFocusableInTouchMode = true
+                        requestFocus()
 
-                    val extraHeaders = mapOf("Referer" to "https://ppv.st/")
-                    loadUrl(targetPlayUrl, extraHeaders)
+                        settings.apply {
+                            javaScriptEnabled = true
+                            domStorageEnabled = true
+                            databaseEnabled = true
+                            setSupportMultipleWindows(false)
+                            javaScriptCanOpenWindowsAutomatically = false
+                            mediaPlaybackRequiresUserGesture = false
+                            mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                            userAgentString =
+                                "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
+                        }
+
+                        webChromeClient = object : WebChromeClient() {
+                            override fun onCreateWindow(
+                                view: WebView?,
+                                isDialog: Boolean,
+                                isUserGesture: Boolean,
+                                resultMsg: android.os.Message?
+                            ): Boolean = false
+
+                            override fun onShowCustomView(view: android.view.View?, callback: CustomViewCallback?) {
+                                customVideoView = view
+                            }
+
+                            override fun onHideCustomView() {
+                                customVideoView = null
+                            }
+                        }
+
+                        webViewClient = object : WebViewClient() {
+                            override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                                super.onPageStarted(view, url, favicon)
+                                view?.evaluateJavascript(
+                                    """
+                                    try {
+                                        Object.defineProperty(window, 'frameElement', { get: function() { return null; } });
+                                    } catch(e) {}
+                                    """.trimIndent(),
+                                    null
+                                )
+                            }
+
+                            override fun shouldOverrideUrlLoading(
+                                view: WebView?,
+                                request: WebResourceRequest?
+                            ): Boolean {
+                                val nextUrl = request?.url?.toString() ?: return true
+                                val lower = nextUrl.lowercase()
+                                val isAllowed = lower.contains("ppv.") ||
+                                    lower.contains("embed") ||
+                                    lower.contains("player") ||
+                                    lower.contains("stream")
+                                return !isAllowed
+                            }
+
+                            override fun onPageFinished(view: WebView?, url: String?) {
+                                super.onPageFinished(view, url)
+                                isWebLoading = false
+
+                                // Clean site headers/chat while preserving native video player layout & controls
+                                val cleanPlayerJs = """
+                                    (function() {
+                                        if (!document.getElementById('clean-sport-player')) {
+                                            var s = document.createElement('style');
+                                            s.id = 'clean-sport-player';
+                                            s.innerHTML = 'header, nav, footer, .navbar, .chat, #chat, .sidebar, .ads, ins, [class*="login"], [class*="register"] { display: none !important; } body, html { background: #000 !important; margin: 0 !important; padding: 0 !important; }';
+                                            document.head.appendChild(s);
+                                        }
+
+                                        document.querySelectorAll('iframe[sandbox]').forEach(function(ifr) {
+                                            ifr.removeAttribute('sandbox');
+                                            ifr.src = ifr.src;
+                                        });
+
+                                        function tryPlay() {
+                                            document.querySelectorAll('video').forEach(function(v) {
+                                                v.setAttribute('controls', 'true');
+                                                v.setAttribute('playsinline', 'true');
+                                                v.muted = false;
+                                                v.play().catch(function(){});
+                                            });
+                                            document.querySelectorAll('button, .play-btn, .vjs-big-play-button, [aria-label*="Play"]').forEach(function(b) {
+                                                b.click();
+                                            });
+                                        }
+                                        tryPlay();
+                                        setTimeout(tryPlay, 1500);
+                                        setTimeout(tryPlay, 3500);
+                                    })();
+                                """.trimIndent()
+                                view?.evaluateJavascript(cleanPlayerJs, null)
+                            }
+
+                            override fun shouldInterceptRequest(
+                                view: WebView?,
+                                request: WebResourceRequest?
+                            ): WebResourceResponse? {
+                                val url = request?.url?.toString() ?: return null
+                                val lower = url.lowercase()
+
+                                val isAd = lower.contains("google-analytics") ||
+                                    lower.contains("doubleclick") ||
+                                    lower.contains("googlesyndication") ||
+                                    lower.contains("popads") ||
+                                    lower.contains("popcash") ||
+                                    lower.contains("adsterra") ||
+                                    lower.contains("propellerads") ||
+                                    lower.contains("exoclick") ||
+                                    lower.contains("yandex") ||
+                                    lower.contains("histats")
+
+                                if (isAd) {
+                                    return WebResourceResponse("text/plain", "UTF-8", ByteArrayInputStream(ByteArray(0)))
+                                }
+                                return null
+                            }
+                        }
+
+                        loadUrl(targetPlayUrl, mapOf("Referer" to "https://ppv.st/"))
+                    }
                 }
-            }
-        )
+            )
+        }
 
         // Render native HTML5 fullscreen custom view if triggered by the web player
         val fsView = customVideoView
@@ -811,6 +793,81 @@ fun SportStreamPlayerView(
                     .fillMaxSize()
                     .background(Color.Black)
             )
+        }
+
+        // Native Top Controls Overlay (always appears on screen tap)
+        AnimatedVisibility(
+            visible = controlsVisible || isWebLoading,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .fillMaxWidth()
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Color(0xB3000000))
+                    .padding(horizontal = 20.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                    OutlinedButton(
+                        onClick = onBack,
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, Color(0xFF4B5563)),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = Color(0xCC111827),
+                            contentColor = Color.White
+                        )
+                    ) {
+                        Text("‹ Back", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Text(
+                        text = event.title,
+                        color = Color.White,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1
+                    )
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = {
+                            webViewRef?.evaluateJavascript(
+                                "document.querySelectorAll('video').forEach(v => v.paused ? v.play() : v.pause());",
+                                null
+                            )
+                        },
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, Color(0xFF10B981)),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = Color(0xCC111827),
+                            contentColor = Color.White
+                        )
+                    ) {
+                        Text("Play / Pause", fontSize = 12.sp)
+                    }
+
+                    OutlinedButton(
+                        onClick = {
+                            isWebLoading = true
+                            reloadNonce++
+                        },
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, Color(0xFF4B5563)),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = Color(0xCC111827),
+                            contentColor = Color.LightGray
+                        )
+                    ) {
+                        Text("Reload", fontSize = 12.sp)
+                    }
+                }
+            }
         }
 
         if (isWebLoading) {

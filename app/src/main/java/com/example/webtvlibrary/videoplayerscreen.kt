@@ -1,6 +1,7 @@
 package com.example.webtvlibrary
 
 import android.app.Activity
+import android.view.TextureView
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
@@ -9,6 +10,8 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ButtonDefaults
@@ -30,6 +33,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
@@ -50,7 +54,10 @@ fun VideoPlayerScreen(
 ) {
     val context = LocalContext.current
     var isBuffering by remember { mutableStateOf(true) }
+    var isPlaying by remember { mutableStateOf(true) }
     var controlsVisible by remember { mutableStateOf(true) }
+    var hasRenderedFirstFrame by remember { mutableStateOf(false) }
+    var playerViewRef by remember { mutableStateOf<PlayerView?>(null) }
 
     // Keep screen awake & enable immersive fullscreen while playing
     DisposableEffect(context) {
@@ -101,6 +108,20 @@ fun VideoPlayerScreen(
                         isBuffering = playbackState == Player.STATE_BUFFERING
                     }
 
+                    override fun onIsPlayingChanged(playing: Boolean) {
+                        isPlaying = playing
+                    }
+
+                    override fun onRenderedFirstFrame() {
+                        hasRenderedFirstFrame = true
+                    }
+
+                    override fun onVideoSizeChanged(videoSize: VideoSize) {
+                        if (videoSize.width > 0 && videoSize.height > 0) {
+                            hasRenderedFirstFrame = true
+                        }
+                    }
+
                     override fun onPlayerError(error: PlaybackException) {
                         onPlaybackError?.invoke()
                     }
@@ -114,13 +135,31 @@ fun VideoPlayerScreen(
             }
     }
 
-    // If stream stays stuck buffering for > 12 seconds on a live sports stream, trigger fallback
+    // If audio plays for > 6 seconds with zero video frames rendered (black screen), trigger fallback
+    LaunchedEffect(stream, isPlaying, hasRenderedFirstFrame) {
+        if (isPlaying && !hasRenderedFirstFrame && onPlaybackError != null) {
+            delay(6_000)
+            if (!hasRenderedFirstFrame) {
+                onPlaybackError()
+            }
+        }
+    }
+
+    // If stream stays stuck buffering for > 12 seconds, trigger fallback
     LaunchedEffect(stream, isBuffering) {
         if (isBuffering && onPlaybackError != null) {
             delay(12_000)
             if (isBuffering) {
                 onPlaybackError()
             }
+        }
+    }
+
+    // Auto-hide custom overlay controls after 4 seconds when playing
+    LaunchedEffect(controlsVisible, isPlaying) {
+        if (controlsVisible && isPlaying) {
+            delay(4_000)
+            controlsVisible = false
         }
     }
 
@@ -154,74 +193,121 @@ fun VideoPlayerScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black),
+            .background(Color.Black)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null
+            ) {
+                controlsVisible = !controlsVisible
+                if (controlsVisible) {
+                    playerViewRef?.showController()
+                } else {
+                    playerViewRef?.hideController()
+                }
+            },
         contentAlignment = Alignment.Center
     ) {
+        // Render directly to a TextureView so Compose never clips or hides the video surface
+        AndroidView(
+            factory = { ctx ->
+                TextureView(ctx).apply {
+                    keepScreenOn = true
+                    exoPlayer.setVideoTextureView(this)
+                }
+            },
+            modifier = Modifier.fillMaxSize()
+        )
+
+        // Overlay PlayerView solely for transport controls (scrubber, seek, pause/play)
         AndroidView(
             factory = { ctx ->
                 PlayerView(ctx).apply {
+                    playerViewRef = this
                     player = exoPlayer
                     useController = true
-                    keepScreenOn = true
-                    setControllerVisibilityListener(
-                        PlayerView.ControllerVisibilityListener { visibility ->
-                            controlsVisible = visibility == android.view.View.VISIBLE
-                        }
-                    )
+                    setShutterBackgroundColor(android.graphics.Color.TRANSPARENT)
+                    setBackgroundColor(android.graphics.Color.TRANSPARENT)
                     requestFocus()
                 }
             },
             modifier = Modifier.fillMaxSize()
         )
 
-        if (onNextEpisode != null && nextEpisodeLabel != null) {
-            AnimatedVisibility(
-                visible = controlsVisible || isBuffering,
-                enter = fadeIn(),
-                exit = fadeOut(),
+        // Top bar overlay (Back + Title + Next Episode button) always responsive on tap
+        AnimatedVisibility(
+            visible = controlsVisible || isBuffering,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .fillMaxWidth()
+        ) {
+            Row(
                 modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(24.dp)
+                    .fillMaxWidth()
+                    .background(Color(0x99000000))
+                    .padding(horizontal = 24.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                OutlinedButton(
-                    onClick = {
-                        if (exoPlayer.duration > 0L) {
-                            onProgressUpdate(exoPlayer.currentPosition, exoPlayer.duration)
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                    OutlinedButton(
+                        onClick = { handleExit() },
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, Color(0xFF4B5563)),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = Color(0xCC111827),
+                            contentColor = Color.White
+                        )
+                    ) {
+                        Text("‹ Back", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                    Spacer(modifier = Modifier.width(14.dp))
+                    Column {
+                        Text(
+                            text = stream.title,
+                            color = Color.White,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1
+                        )
+                        if (stream.subtitle.isNotEmpty()) {
+                            Text(
+                                text = stream.subtitle,
+                                color = Color.LightGray,
+                                fontSize = 12.sp
+                            )
                         }
-                        onNextEpisode()
-                    },
-                    shape = RoundedCornerShape(8.dp),
-                    border = BorderStroke(1.dp, Color(0xFF3B82F6)),
-                    colors = ButtonDefaults.outlinedButtonColors(
-                        containerColor = Color(0xCC111827),
-                        contentColor = Color.White
-                    )
-                ) {
-                    Text(
-                        text = nextEpisodeLabel,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
+                    }
+                }
+
+                if (onNextEpisode != null && nextEpisodeLabel != null) {
+                    OutlinedButton(
+                        onClick = {
+                            if (exoPlayer.duration > 0L) {
+                                onProgressUpdate(exoPlayer.currentPosition, exoPlayer.duration)
+                            }
+                            onNextEpisode()
+                        },
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, Color(0xFF3B82F6)),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = Color(0xCC111827),
+                            contentColor = Color.White
+                        )
+                    ) {
+                        Text(
+                            text = nextEpisodeLabel,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
                 }
             }
         }
 
         if (isBuffering) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                CircularProgressIndicator(color = Color(0xFF3B82F6))
-                Spacer(modifier = Modifier.height(12.dp))
-                Text(
-                    text = stream.title,
-                    color = Color.White,
-                    fontSize = 18.sp,
-                    fontWeight = FontWeight.Bold
-                )
-                Text(
-                    text = stream.subtitle,
-                    color = Color.LightGray,
-                    fontSize = 14.sp
-                )
-            }
+            CircularProgressIndicator(color = Color(0xFF3B82F6))
         }
     }
 }
